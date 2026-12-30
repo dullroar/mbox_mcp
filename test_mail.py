@@ -191,6 +191,29 @@ class MailTests(unittest.TestCase):
         with self.assertRaises(fs.Denied):
             server.inspect_mbox("alias.mbox")
 
+    def test_eml_attachment(self):
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg.set_content("SECRET BODY")
+        msg.add_attachment(b"private data", maintype="application", subtype="pdf", filename="../secret.pdf")
+        source = self.inp / "one.eml"
+        source.write_bytes(msg.as_bytes())
+        facts = server.inspect_eml(source.name)
+        self.assertNotIn("secret", str(facts).lower())
+        row, = facts["attachments"]
+        args = dict(source_id=facts["source_id"], index=row["index"], path=source.name)
+        with self.assertRaisesRegex(mail.MailError, "invalid_extension"):
+            server.export_attachment(output_path="out.exe", **args)
+        output = server.export_attachment(output_path="out.pdf", **args)
+        self.assertEqual((self.out / "out.pdf").read_bytes(), b"private data")
+        self.assertEqual(output["sha256"], hashlib.sha256(b"private data").hexdigest())
+        with self.assertRaisesRegex(mail.MailError, "conflict"):
+            server.export_attachment(output_path="out.pdf", **args)
+        source.write_bytes(msg.as_bytes() + b"changed")
+        with self.assertRaisesRegex(mail.MailError, "source_changed"):
+            server.export_attachment(output_path="next.pdf", **args)
+        self.assertFalse((self.out / "next.pdf").exists())
+
     def test_real_stdio(self):
         async def exercise():
             params = StdioServerParameters(command=sys.executable, args=[str(Path(server.__file__).resolve())],
@@ -200,7 +223,7 @@ class MailTests(unittest.TestCase):
                 self.assertEqual(info.server_info.name, "mbox_mcp")
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertEqual(names, {"list_roots", "capabilities", "inspect_mbox",
-                                         "export_metadata_csv", "export_eml"})
+                                         "export_metadata_csv", "export_eml", "inspect_eml", "export_attachment"})
 
                 async def call(name, **args):
                     result = await client.call_tool(name, args)

@@ -75,7 +75,9 @@ def capabilities() -> dict[str, Any]:
                 page_bytes=mail.PAGE_BYTES, max_message_bytes=mail.MESSAGE_BYTES,
                 max_header_bytes=mail.HEADER_BYTES, max_field_bytes=mail.FIELD_BYTES,
                 max_top_n=mail.MAX_TOP, page_unique_keys=mail.UNIQUE_KEYS,
-                csv_columns=list(mail.COLUMNS), overwrite=False)
+                csv_columns=list(mail.COLUMNS), overwrite=False, eml_bytes=_MESSAGE_LIMIT,
+                attachment_suffixes=sorted(set(_TYPES.values()) | {".bin"}),
+                handoff=["export_eml", "inspect_eml", "export_attachment", "metadata.inspect_file"])
 
 
 def _path(raw, suffix=".mbox", *, output=False):
@@ -192,6 +194,74 @@ def export_eml(path: FilePath, output_path: FilePath, offset: Offset, source_id:
             remaining -= len(chunk)
     return dict(source_id=current, offset=offset, output_path=output_path,
                 bytes=end - payload, sha256=digest.hexdigest())
+
+
+_MESSAGE_LIMIT = 8 << 20
+_TYPES = {
+    "application/pdf": ".pdf", "application/zip": ".zip", "image/jpeg": ".jpg",
+    "image/png": ".png", "image/gif": ".gif", "image/heic": ".heic",
+    "video/mp4": ".mp4", "audio/mpeg": ".mp3", "application/gpx+xml": ".gpx",
+}
+
+
+def _parts(path):
+    from email.parser import BytesParser
+
+    source = _path(path, ".eml")
+    with source.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise fs.Denied("link")
+        raw = stream.read(_MESSAGE_LIMIT + 1)
+    if len(raw) > _MESSAGE_LIMIT:
+        raise mail.MailError("message_too_large")
+    if _identity(source, info) != _identity(_path(path, ".eml"), source.stat()):
+        raise mail.MailError("source_changed")
+    try:
+        message = BytesParser().parsebytes(raw)
+        parts = []
+        for index, part in enumerate(message.walk()):
+            if index >= 128:
+                raise mail.MailError("part_limit")
+            if part.is_multipart() or not (part.get_content_disposition() == "attachment" or part.get_filename()):
+                continue
+            data = part.get_payload(decode=True)
+            if data is None or part.defects:
+                raise mail.MailError("invalid_attachment")
+            suffix = _TYPES.get(part.get_content_type(), ".bin")
+            parts.append((dict(index=index, suffix=suffix, bytes=len(data),
+                               sha256=hashlib.sha256(data).hexdigest()), data))
+        if message.defects:
+            raise mail.MailError("invalid_message")
+        return hashlib.sha256(raw).hexdigest(), parts
+    except (RecursionError, UnicodeError, TypeError) as exc:
+        raise mail.MailError("invalid_message") from exc
+
+
+@mcp.tool()
+@fs.scoped
+def inspect_eml(path: FilePath) -> dict[str, Any]:
+    """Inspect an exported or standalone EML up to 8 MiB. Return attachment indices,
+    suggested suffixes and hashes only. Pass source_id and index to export_attachment."""
+    source_id, parts = _parts(path)
+    return dict(source_id=source_id, attachments=[row for row, data in parts])
+
+
+@mcp.tool()
+@fs.scoped
+def export_attachment(path: FilePath, output_path: FilePath, source_id: Source,
+                      index: Annotated[int, Field(strict=True, ge=0, le=127)]) -> dict[str, Any]:
+    """Write one decoded EML attachment to a new caller-named file with the reported suffix.
+    Never trust MIME names or open the result automatically. Check with metadata.inspect_file."""
+    current, parts = _parts(path)
+    if current != source_id:
+        raise mail.MailError("source_changed")
+    for row, data in parts:
+        if row["index"] == index:
+            with _stage(output_path, row["suffix"]) as dest:
+                dest.write(data)
+            return dict(row, output_path=output_path)
+    raise mail.MailError("invalid_index")
 
 
 if __name__ == "__main__":

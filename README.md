@@ -18,7 +18,7 @@ Create separate local folders for mail and derivatives. Add this entry to the
 MCP host alongside the other archive tools. Replace the example paths with
 absolute paths on the machine that runs the server. On Windows, use
 `.venv/Scripts/python.exe` and Windows paths. Restart the client and check
-`tools/list` for the five tools below.
+`tools/list` for the seven tools below.
 
 ```json
 {

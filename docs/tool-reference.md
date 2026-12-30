@@ -131,3 +131,15 @@ position returns `invalid_offset`. A message above the size limit returns
 `message_too_large`. Existing destinations return `conflict`.
 On a path denial, use an authorized location. On a failed export, keep the
 last successful cursor. Check the error before retrying.
+
+## Private attachment handoff
+
+Use `inspect_eml` on a local EML or the result of `export_eml`. If necessary,
+bind the export folder as an input root. The limit is 8 MiB and 128 MIME
+parts. The result omits message text and original attachment names.
+
+Pass the EML `source_id`, the attachment `index`, and a new `output_path`
+to `export_attachment`. Use the suggested suffix. Unknown types use `.bin`.
+The server ignores sender paths and refuses to replace files. MIME labels
+are claims. Check the result with `metadata.inspect_file` before routing a
+photo to VIPS, a ZIP to Archive or a video to FFmpeg.
