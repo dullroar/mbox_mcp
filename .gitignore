@@ -39,3 +39,9 @@ driver.out
 .lock
 PAUSE
 STOP
+
+# Private archives and derivatives
+*.mbox
+*.eml
+*.csv
+*.mbox.*
