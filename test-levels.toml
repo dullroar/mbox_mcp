@@ -11,12 +11,15 @@ commands = [
   'python3 scripts/plan_preflight.py --all',
   '''PATH="$(python3 -c 'from scripts.check_context import pinned, ensure_environment; print(ensure_environment(*pinned()).parent)'):$PATH" python3 -c 'import deterministic_controls'''',
   '''PATH="$(python3 -c 'from scripts.check_context import pinned, ensure_environment; print(ensure_environment(*pinned()).parent)'):$PATH" python3 -m unittest discover -v -s tests''',
+  '.venv/bin/python -m unittest -v test_mail',
 ]
 timeout_minutes = 30
 ids = "unittest-verbose"
 ci_workflow = ".github/workflows/context.yml"
 ci_only = [
   'python3 scripts/secret_guard.py --range',
+  'python3 -m venv .venv',
+  '.venv/bin/python -m pip install -r requirements.txt',
   "python3 -c 'from scripts.check_context import pinned, ensure_environment; print(ensure_environment(*pinned()).parent)' >>",
 ]
 
