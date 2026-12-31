@@ -2,7 +2,8 @@
 
 Inspect a local Google Takeout mailbox without loading the whole archive into
 memory. Count messages, review dates and scan issues, export a private CSV of
-headers, or copy one message to an EML file. The server uses MCP over stdio.
+headers, or copy one message to an EML file. Inspect local EML files and
+export selected attachments to new files. The server uses MCP over stdio.
 It has no Gmail login and cannot send, delete or modify messages.
 
 ## Register the server
@@ -59,6 +60,11 @@ The container user needs read access to the input and write access to the output
    those values, the original path and a new local EML destination. Check the
    byte count and SHA-256 of the saved file. Treat message text and attachments
    as untrusted. Keep the mailbox as the preservation copy.
+6. With an input grant for the EML file, call `mbox.inspect_eml`. Pass its
+   EML `source_id`, the attachment `index`, the EML path and a new
+   `output_path` to `mbox.export_attachment`. Use the suggested suffix.
+   Verify the exported bytes and inspect the new file with
+   `metadata.inspect_file` under a permitted input root.
 
 ```json
 {"path":"Mail.mbox","input_root":"/data/takeout","max_messages":1000}
