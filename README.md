@@ -2,7 +2,8 @@
 
 Inspect a local Google Takeout mailbox without loading the whole archive into
 memory. Count messages, review dates and scan issues, export a private CSV of
-headers, or copy one message to an EML file. Inspect local EML files and
+headers, build a private SQLite index, or copy one message to an EML file.
+Inspect local EML files and
 export selected attachments to new files. The server uses MCP over stdio.
 It has no Gmail login and cannot send, delete or modify messages.
 
@@ -19,7 +20,7 @@ Create separate local folders for mail and derivatives. Add this entry to the
 MCP host alongside the other archive tools. Replace the example paths with
 absolute paths on the machine that runs the server. On Windows, use
 `.venv/Scripts/python.exe` and Windows paths. Restart the client and check
-`tools/list` for the seven tools below.
+`tools/list` for the eight tools below.
 
 ```json
 {
@@ -73,6 +74,20 @@ The container user needs read access to the input and write access to the output
 See the [tool reference](docs/tool-reference.md) for envelope support, page
 limits and failure cases. Use the pair of server and tool names when routing.
 Both metadata and mbox have a tool named `export_metadata_csv`.
+
+## Review a complete mailbox
+
+Call `export_review_index` once for a local `.sqlite` file. It counts addresses
+across the whole mailbox, including addresses that occur on different pages.
+It records labels, list and reply headers, one-time correspondents and exact
+message sizes. You can supply private JSON identity rules for owners, aliases,
+people and mailing lists. Keep them outside the checkout.
+
+Set `include_mime` to true to measure text and hash decoded attachments.
+This reads full messages and can take several minutes. The index contains
+private headers and attachment names. It contains no body text or attachment
+data. Use `file_metadata.query_sqlite` on the closed file. See the
+[limits, rules and sample queries](docs/tool-reference.md#review-a-whole-mailbox).
 
 ## The local archive suite
 

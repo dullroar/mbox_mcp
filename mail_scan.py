@@ -23,6 +23,10 @@ MAX_MESSAGES = 100000
 MAX_TOP = 50
 COLUMNS = ("source_id", "offset", "message_bytes", "date_utc", "from", "to", "cc",
            "bcc", "labels", "message_id", "subject", "issues")
+ADDRESS_FIELDS = ("from", "to", "cc", "bcc", "reply-to", "delivered-to",
+                  "x-original-to", "x-forwarded-to", "x-forwarded-for")
+HEADER_FIELDS = frozenset((*ADDRESS_FIELDS, "date", "subject", "message-id",
+                           "x-gmail-labels", "in-reply-to", "list-id"))
 
 # Accept both traditional Unix envelopes and the numeric UTC offset in Takeout.
 # Search only after LF. Do not split on ordinary prose that starts with "From ".
@@ -39,8 +43,8 @@ class MailError(ValueError):
     """A public, fixed error code without private paths or mail text."""
 
 
-def records(stream: BinaryIO, start: int, size: int):
-    """Yield envelope start, content start and end. The caller can seek between yields."""
+def records(stream: BinaryIO, start: int, size: int, *, digest=None):
+    """Yield envelope start, content start and end. Only a full traversal completes the digest."""
     if not size and not start:
         return
     if not 0 <= start < size:
@@ -53,6 +57,8 @@ def records(stream: BinaryIO, start: int, size: int):
     line = stream.readline(ENVELOPE_BYTES)
     if not line.endswith(b"\n") or not _ENVELOPE.match(b"\n" + line):
         raise MailError("invalid_offset" if start else "invalid_mbox")
+    if digest is not None:
+        digest.update(line)
     payload = start + len(line)
     pos = payload
     tail = b"\n"
@@ -61,6 +67,8 @@ def records(stream: BinaryIO, start: int, size: int):
         chunk = stream.read(min(CHUNK, size - pos))
         if not chunk:
             raise MailError("source_changed")
+        if digest is not None:
+            digest.update(chunk)  # Exclude the overlap and the caller's per-message reads.
         block = tail + chunk
         base = pos - len(tail)
         for match in _ENVELOPE.finditer(block):
@@ -80,7 +88,7 @@ def records(stream: BinaryIO, start: int, size: int):
     yield start, payload, size
 
 
-def _headers(stream, payload, end, issues):
+def read_headers(stream, payload, end, issues):
     stream.seek(payload)
     data = bytearray()
     while len(data) < HEADER_BYTES and payload + len(data) < end:
@@ -99,7 +107,7 @@ def _headers(stream, payload, end, issues):
     values = {}
     for key, value in message.raw_items():
         name = key.lower()
-        if name in ("date", "from", "to", "cc", "bcc", "subject", "message-id", "x-gmail-labels"):
+        if name in HEADER_FIELDS:
             values.setdefault(name, []).append(value)
     return values
 
@@ -111,7 +119,7 @@ def _decode(value):
                    for part, charset in decode_header(value))
 
 
-def _field(headers, name, issues):
+def field(headers, name, issues):
     value = ", ".join(headers.get(name, ()))
     if len(value) > FIELD_BYTES:
         issues.add("large_field")
@@ -125,7 +133,7 @@ def _field(headers, name, issues):
     return " ".join(decoded.replace("\x00", "").split())
 
 
-def _utc(text, issues):
+def utc(text, issues):
     try:
         stamp = parsedate_to_datetime(text)
         if stamp.tzinfo is not None:
@@ -136,7 +144,7 @@ def _utc(text, issues):
     return None
 
 
-def _labels(value, issues):
+def labels_from(value, issues):
     try:
         items = next(csv.reader([value], skipinitialspace=True, strict=True))
         if any(len(item) > 256 for item in items):
@@ -147,19 +155,21 @@ def _labels(value, issues):
         return []
 
 
-def _addresses(fields, issues):
+def address_pairs(fields, issues):
     try:
         pairs = getaddresses([field for field in fields if field])
     except (ValueError, IndexError, RecursionError):
         issues.add("invalid_address")
-        return set()
-    result = set()
-    for _, address in pairs:
+        return
+    for name, address in pairs:
         if "@" in address and len(address) <= 320:
-            result.add(address.casefold())
+            yield name, address.casefold()
         elif address or any(fields):
             issues.add("invalid_address")
-    return result
+
+
+def _addresses(fields, issues):
+    return {address for _, address in address_pairs(fields, issues)}
 
 
 def safe_cell(value):
@@ -177,21 +187,21 @@ def scan(stream, start, size, source_id, max_messages, top_n=0, writer=None):
     end = start
     for offset, payload, end in records(stream, start, size):
         issues = set()
-        headers = _headers(stream, payload, end, issues)
-        date = _utc(_field(headers, "date", issues), issues)
+        headers = read_headers(stream, payload, end, issues)
+        date = utc(field(headers, "date", issues), issues)
         if date:
             first = min(first or date, date)
             last = max(last or date, date)
         if top_n or writer:
-            participants = [_field(headers, key, issues) for key in ("from", "to", "cc", "bcc")]
-            labels = _labels(_field(headers, "x-gmail-labels", issues), issues)
+            participants = [field(headers, key, issues) for key in ("from", "to", "cc", "bcc")]
+            labels = labels_from(field(headers, "x-gmail-labels", issues), issues)
             if top_n:
                 totals["senders"].update(_addresses(participants[:1], issues))
                 totals["recipients"].update(_addresses(participants[1:], issues))
                 totals["labels"].update(labels)
             if writer:
-                message_id = _field(headers, "message-id", issues)
-                subject = _field(headers, "subject", issues)
+                message_id = field(headers, "message-id", issues)
+                subject = field(headers, "subject", issues)
                 row = [source_id, offset, end - payload, date, *participants,
                        json.dumps(labels, ensure_ascii=False), message_id, subject,
                        ",".join(sorted(issues))]

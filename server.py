@@ -14,8 +14,9 @@ from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field, ValidationError
+from pydantic import Field, StrictBool, ValidationError
 
+import mail_index
 import mail_scan as mail
 import mcp_fs_policy as fs
 
@@ -76,6 +77,10 @@ def capabilities() -> dict[str, Any]:
                 max_header_bytes=mail.HEADER_BYTES, max_field_bytes=mail.FIELD_BYTES,
                 max_top_n=mail.MAX_TOP, page_unique_keys=mail.UNIQUE_KEYS,
                 csv_columns=list(mail.COLUMNS), overwrite=False, eml_bytes=_MESSAGE_LIMIT,
+                review_index=dict(max_bytes=mail_index.INDEX_BYTES, max_messages=mail_index.INDEX_MESSAGES,
+                                  database_bytes=mail_index.DATABASE_BYTES, identity_bytes=mail_index.IDENTITY_BYTES,
+                                  mime_bytes=mail_index.MIME_BYTES, mime_parts=mail_index.MIME_PARTS,
+                                  address_fields=list(mail.ADDRESS_FIELDS)),
                 attachment_suffixes=sorted(set(_TYPES.values()) | {".bin"}),
                 handoff=["export_eml", "inspect_eml", "export_attachment", "metadata.inspect_file"])
 
@@ -90,7 +95,8 @@ def _path(raw, suffix=".mbox", *, output=False):
     if output:
         if not path.parent.is_dir():
             raise mail.MailError("missing_folder")
-        if path.exists():
+        if path.exists() or (suffix == ".sqlite" and any(
+                os.path.lexists(str(path) + sidecar) for sidecar in ("-wal", "-shm", "-journal"))):
             raise mail.MailError("conflict")
     elif not path.is_file():
         raise mail.MailError("missing_input")
@@ -103,8 +109,8 @@ def _identity(path, info):
 
 
 @contextmanager
-def _source(raw):
-    path = _path(raw)
+def _source(raw, suffix=".mbox"):
+    path = _path(raw, suffix)
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -112,7 +118,7 @@ def _source(raw):
         source_id = _identity(path, info)
         yield stream, info.st_size, source_id
         if (_identity(path, os.fstat(stream.fileno())) != source_id
-                or _identity(_path(raw), path.stat()) != source_id):
+                or _identity(_path(raw, suffix), path.stat()) != source_id):
             raise mail.MailError("source_changed")
 
 
@@ -171,6 +177,30 @@ def export_metadata_csv(path: FilePath, output_path: FilePath, cursor: Cursor | 
 
 @mcp.tool()
 @fs.scoped
+def export_review_index(path: FilePath, output_path: FilePath,
+                        identities_path: FilePath | None = None, include_mime: StrictBool = False,
+                        as_of: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None
+                        ) -> dict[str, Any]:
+    """Build one private .sqlite snapshot of the whole mailbox for metadata.query_sqlite.
+    Includes Subject, Bcc, labels, reply and list fields, address activity and one-offs.
+    Optionally supply local identity rules (.json) and an ISO reference date. Set
+    include_mime to measure bodies and hash attachments. Large jobs can take minutes.
+    Returns counts, dates and job details. No mail text, overwrites or Gmail actions."""
+    rules = None
+    if identities_path is not None:
+        with _source(identities_path, ".json") as (config, length, _):
+            if length > mail_index.IDENTITY_BYTES:
+                raise mail.MailError("identity_limit")
+            rules = config.read(length)
+            if len(rules) != length:
+                raise mail.MailError("source_changed")
+    with _stage(output_path, ".sqlite") as dest, _source(path) as (stream, size, source_id):
+        result = mail_index.build(stream, size, source_id, dest.name, rules, include_mime, as_of)
+    return dict(result, output_path=output_path)
+
+
+@mcp.tool()
+@fs.scoped
 def export_eml(path: FilePath, output_path: FilePath, offset: Offset, source_id: Source) -> dict[str, Any]:
     """Copy one full private message, including body and attachments, to a new
     local .eml. Supply offset and source_id from the CSV. Preserves stored
@@ -223,7 +253,7 @@ def _parts(path):
         for index, part in enumerate(message.walk()):
             if index >= 128:
                 raise mail.MailError("part_limit")
-            if part.is_multipart() or not (part.get_content_disposition() == "attachment" or part.get_filename()):
+            if part.is_multipart() or not mail_index.is_attachment(part):
                 continue
             data = part.get_payload(decode=True)
             if data is None or part.defects:
