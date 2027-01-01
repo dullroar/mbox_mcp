@@ -6,15 +6,18 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+import mail_index
 import mail_scan as mail
 import mcp_fs_policy as fs
 import server
@@ -130,6 +133,167 @@ class MailTests(unittest.TestCase):
         self.assertEqual(result["issues"], {"large_header": 1, "undated": 2, "encoding": 1})
         self.assertIsNone(result["first_utc"])
 
+    def test_index_is_global_private_and_uses_explicit_rules_before_the_catch_all(self):
+        rules = {
+            "catch_all_domains": ["example.invalid"],
+            "addresses": {
+                "AUTHOR@example.invalid": {"role": "owner"},
+                "test@example.invalid": {"role": "person", "name": "Reader"},
+                "new@example.invalid": {"role": "alias"},
+                "absent@example.invalid": {"role": "alias"},
+                "group@example.invalid": {"role": "list"},
+            },
+        }
+        data = json.dumps(rules).encode()
+        (self.inp / "config.json").write_bytes(data)
+        extra = (b"From: First <first@example.invalid>\nTo: group@example.invalid, new@example.invalid\n"
+                 b"Cc: new@example.invalid\nDelivered-To: new@example.invalid\n"
+                 b"Reply-To: Other <other@example.invalid>\nList-Id: <group.example.invalid>\n"
+                 b"In-Reply-To: <first@example.invalid>\nSubject: reply\n\nhidden body")
+        self.path.write_bytes(MAILBOX + b"\n" + UNIX + extra)
+        with patch.object(mail, "PAGE_BYTES", 1), patch.object(mail, "CHUNK", 37):
+            result = server.export_review_index(self.path.name, "out.sqlite", "config.json", as_of="2026-01-01")
+        self.assertEqual(result["mbox_sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.assertEqual(result["messages"], 3)
+        self.assertEqual(result["one_off_messages"], 1)
+        for text in ("Reader", "example.invalid", "hidden body", "Inbox", "Author", "SECRET"):
+            self.assertNotIn(text, str(result))
+        path = self.out / "out.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT * FROM source").fetchone(),
+                             (result["source_id"], result["mbox_sha256"], self.path.stat().st_size, 3, 0, "2026-01-01",
+                              hashlib.sha256(data).hexdigest()))
+            self.assertEqual(db.execute("SELECT field,address FROM one_offs").fetchall(),
+                             [("to", "group@example.invalid")])
+            self.assertEqual(db.execute("SELECT role,name,to_messages,months_since,status FROM activity "
+                                        "WHERE address='test@example.invalid'").fetchone(),
+                             ("person", "Reader", 2, 24, "stale"))
+            self.assertEqual(db.execute("SELECT appearances,messages,status FROM activity "
+                                        "WHERE address='new@example.invalid'").fetchone(), (3, 1, "undated"))
+            self.assertEqual(db.execute("SELECT role, status FROM activity WHERE messages=0").fetchall(),
+                             [("alias", "unseen")])
+            self.assertEqual(db.execute("SELECT count(*) FROM labels WHERE label='Inbox'").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT offset,message_bytes,from_name,attachment_count "
+                                        "FROM messages WHERE offset=0").fetchone(), (0, len(FIRST), "Author", None))
+            self.assertEqual(db.execute("SELECT list_id FROM messages WHERE is_reply").fetchall(),
+                             [("<group.example.invalid>",)])
+        self.assertNotIn(b"hidden body", path.read_bytes())
+        self.assertEqual(list(self.out.iterdir()), [path])
+
+    def test_mime_index_measures_bodies_and_identifies_repeated_payloads(self):
+        from email.message import EmailMessage
+        message = EmailMessage()
+        message["Subject"] = "Re: first"
+        message.set_content("two words")
+        message.add_alternative("<p>HTML</p>", subtype="html")
+        message.add_attachment(b"secret data", maintype="application", subtype="pdf", filename="../a.pdf")
+        raw = message.as_bytes()
+        self.path.write_bytes((UNIX + raw) * 2)
+        result = server.export_review_index(self.path.name, "out.sqlite", include_mime=True)
+        self.assertEqual(result["issues"], {"undated": 2})
+        path = self.out / "out.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT text_words,text_bytes,html_bytes,is_reply,"
+                                        "attachment_count,attachment_bytes FROM messages").fetchall(),
+                             [(2, 10, 12, 1, 1, 11)] * 2)
+            self.assertEqual(db.execute("SELECT filename,content_type,decoded_bytes,sha256,count(*) "
+                                        "FROM attachments GROUP BY sha256").fetchall(),
+                             [("../a.pdf", "application/pdf", 11, hashlib.sha256(b"secret data").hexdigest(), 2)])
+        for private in (b"secret data", b"two words", b"<p>HTML</p>"):
+            self.assertNotIn(private, path.read_bytes())
+        self.assertEqual(list(self.out.iterdir()), [path])
+        self.assertFalse((self.base / "a.pdf").exists())
+
+    def test_index_unknown_mime_metrics_and_local_errors(self):
+        damaged = (b"Content-Type: application/pdf\nContent-Disposition: attachment\n"
+                   b"Content-Transfer-Encoding: base64\n\nA\n")
+        multipart = (b"Content-Type: multipart/mixed; boundary=x\n\n--x\n\nhello\n--x--\n")
+        self.path.write_bytes(UNIX + damaged + UNIX + multipart + UNIX + b"\nsmall\n" + TAKEOUT + FIRST)
+        with patch.object(mail_index, "MIME_BYTES", len(FIRST) - 1), patch.object(mail_index, "MIME_PARTS", 1):
+            result = server.export_review_index(self.path.name, "issues.sqlite", include_mime=True)
+        self.assertEqual(result["issues"], {"undated": 3, "invalid_mime": 1, "part_limit": 1, "mime_too_large": 1})
+        with closing(sqlite3.connect(self.out / "issues.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT attachment_count FROM messages ORDER BY offset").fetchall(),
+                             [(None,), (None,), (0,), (None,)])
+            self.assertEqual(db.execute("SELECT as_of FROM source").fetchone(), ("2024-01-02",))
+            self.assertEqual(db.execute("SELECT count(*) FROM attachments").fetchone(), (0,))
+
+    def test_index_activity_windows_and_one_off_fields(self):
+        self.path.write_bytes(b"".join(
+            UNIX + b"From: sender@example.invalid\nTo: a" + str(i).encode() + b"@example.invalid\n"
+            + b"Date: 1 " + stamp + b" 12:00:00 +0000\n\n"
+            for i, stamp in enumerate((b"Jan 2025", b"Feb 2023", b"Jan 2023", b"Feb 2021", b"Jan 2021"))))
+        result = server.export_review_index(self.path.name, "out.sqlite", as_of="2024-02-10")
+        self.assertEqual(result["one_off_messages"], 5)
+        with closing(sqlite3.connect(self.out / "out.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT months_since,status FROM activity WHERE to_messages=1 "
+                                        "ORDER BY address").fetchall(), [
+                (-11, "future"), (12, "active"), (13, "stale"), (36, "stale"), (37, "inactive")])
+            self.assertEqual(db.execute("SELECT DISTINCT field FROM one_offs").fetchall(), [("to",)])
+
+    def test_index_limits_bad_rules_and_no_partial_publication(self):
+        def export(**kwargs):
+            return server.export_review_index(self.path.name, "check.sqlite", **kwargs)
+
+        rules = self.inp / "rules.json"
+        for text in ('[]', '{"addresses": {}, "addresses": {}}', '{"unknown": []}',
+                     '{"addresses":{"x@example.invalid":{"role":"invalid"}}}',
+                     '{"addresses":{"X@example.invalid":{"role":"owner"},"x@example.invalid":{"role":"list"}}}',
+                     '{"catch_all_domains":["*.example.invalid"]}'):
+            rules.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(mail.MailError, "invalid_identities"):
+                export(identities_path=rules.name)
+        with patch.object(mail_index, "IDENTITY_BYTES", 1):
+            with self.assertRaisesRegex(mail.MailError, "identity_limit"):
+                export(identities_path=rules.name)
+        with self.assertRaisesRegex(mail.MailError, "invalid_date"):
+            export(as_of="2024-02-30")
+        with self.assertRaises(fs.Denied):
+            export(identities_path=str(self.out / "rules.json"))
+        for limit in ("INDEX_BYTES", "INDEX_MESSAGES"):
+            with patch.object(mail_index, limit, 1), self.assertRaisesRegex(mail.MailError, "index_limit"):
+                export()
+        original = mail_index.build
+
+        def change(*args):
+            result = original(*args)
+            self.path.write_bytes(b"")
+            return result
+
+        with patch.object(mail_index, "build", side_effect=change):
+            with self.assertRaisesRegex(mail.MailError, "source_changed"):
+                export()
+        self.assertEqual(list(self.out.iterdir()), [])
+        for suffix in ("-journal", "-wal", "-shm"):
+            stale = self.out / ("check.sqlite" + suffix)
+            stale.write_bytes(b"held")
+            with self.assertRaisesRegex(mail.MailError, "conflict"):
+                export()
+            self.assertEqual(stale.read_bytes(), b"held")
+            stale.unlink()
+        empty = export()
+        self.assertEqual(empty["messages"], 0)
+        self.assertEqual(empty["mbox_sha256"], hashlib.sha256(b"").hexdigest())
+        with self.assertRaisesRegex(mail.MailError, "conflict"):
+            export()
+
+    def test_index_field_counts_and_bad_header(self):
+        self.path.write_bytes(
+            UNIX + b"From: reader@example.invalid\nReply-To: Reader@example.invalid\n"
+            b"To: user@example.invalid, USER@example.invalid\nBcc: user@example.invalid\n"
+            b"X-Forwarded-For: other@example.invalid\n\nbody\n"
+            + UNIX + b"Subject: " + b"x" * mail.HEADER_BYTES + b"\n\nbody")
+        report = server.export_review_index(self.path.name, "mail.sqlite", include_mime=True)
+        self.assertEqual(report["one_off_messages"], 1)
+        with closing(sqlite3.connect(self.out / "mail.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT appearances,messages,sender_hits,recipient_hits "
+                                        "FROM activity ORDER BY address").fetchall(),
+                             [(1, 1, 0, 1), (2, 1, 2, 0), (3, 1, 0, 3)])
+            self.assertEqual(db.execute("SELECT field FROM one_offs ORDER BY field").fetchall(),
+                             [("from",), ("to",)])
+            self.assertEqual(db.execute("SELECT attachment_count FROM messages ORDER BY offset").fetchall(),
+                             [(0,), (None,)])
+
     def test_damaged_headers_stay_local_to_one_record(self):
         self.path.write_bytes(
             UNIX + b"Subject: =?utf-8?b?A?=\nDate: Thu, 3 Jan 2002 12:00:00 -0000\n\n"
@@ -223,7 +387,8 @@ class MailTests(unittest.TestCase):
                 self.assertEqual(info.server_info.name, "mbox_mcp")
                 names = {tool.name for tool in (await client.list_tools()).tools}
                 self.assertEqual(names, {"list_roots", "capabilities", "inspect_mbox",
-                                         "export_metadata_csv", "export_eml", "inspect_eml", "export_attachment"})
+                                         "export_metadata_csv", "export_eml", "inspect_eml", "export_attachment",
+                                         "export_review_index"})
 
                 async def call(name, **args):
                     result = await client.call_tool(name, args)
@@ -236,6 +401,15 @@ class MailTests(unittest.TestCase):
                 self.assertEqual((await call("capabilities"))["inputs"], 1)
                 args = dict(path=self.path.name, input_root=str(self.inp), output_root=str(self.out))
                 page = await call("inspect_mbox", **args, max_messages=1)
+                report = await call("export_review_index", **args, output_path="mail.sqlite", include_mime=True)
+                self.assertEqual(report["messages"], 2)
+                self.assertEqual(report["source_id"], page["source_id"])
+                self.assertNotIn("example.invalid", str(report))
+                for invalid in (dict(include_mime="false"), dict(as_of="yesterday"), dict(overwrite=True)):
+                    error = await client.call_tool("export_review_index", {**args, "output_path": "bad.sqlite", **invalid})
+                    self.assertTrue(error.is_error)
+                    self.assertIn("invalid_argument", error.content[0].text)
+                    self.assertFalse((self.out / "bad.sqlite").exists())
                 rows = await call("export_metadata_csv", **args, cursor=page["next_cursor"], output_path="one.csv")
                 self.assertEqual(rows["rows"], 1)
                 await call("export_eml", **args, offset=OFFSET, source_id=page["source_id"], output_path="one.eml")

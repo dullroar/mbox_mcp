@@ -14,7 +14,7 @@ In each list, the first entry becomes the default folder.
 A configured list replaces the corresponding default grants.
 An empty list causes a denial.
 
-All three file tools accept these options.
+All file tools accept these options.
 
 | Option | Use |
 | --- | --- |
@@ -73,6 +73,7 @@ It sorts by count, then by value for ties. Counts apply to this page only.
 When the lists reach 16384 distinct keys in total, the page ends after
 the current message. A value can fall outside the top results on some pages.
 Use all CSV rows for exact mailbox-wide analysis.
+You can also use a single review index for the whole file.
 
 ## Export private metadata
 
@@ -97,6 +98,121 @@ It prefixes formula-like text cells with an apostrophe. The `labels` cell
 contains a JSON array. An empty date cell means the date was unavailable.
 The `issues` cell lists comma-separated codes. Import the file with a CSV
 reader. Keep the identity and offset values unchanged.
+
+## Review a whole mailbox
+
+Use `export_review_index` for one local mailbox. Give it a new `.sqlite`
+destination. The server reads the source in order and publishes a closed
+database after the source check. The response gives the source ID, size,
+SHA-256 of all original bytes including the envelopes (`mbox_sha256`),
+output path, MIME choice, UTC date range, counts and issue totals.
+It omits addresses, subjects, labels, identity rules and filenames.
+
+```json
+{
+  "path": "Mail.mbox",
+  "output_path": "review.sqlite",
+  "identities_path": "review.identities.json",
+  "as_of": "2024-12-31",
+  "include_mime": true
+}
+```
+
+Only `path` and `output_path` are required. Choose a client timeout long
+enough for a complete read. This call has no cursor. For a quick sample
+use `inspect_mbox`. For jobs that must resume use `export_metadata_csv`.
+The index accepts up to 64 GiB of input and 1 million messages. The database
+limit is 2 GiB. Leave room for temporary files. Check `capabilities.review_index`.
+If a job exceeds a limit or the source changes, the server publishes no index.
+
+### Private identities
+
+Supply a UTF-8 JSON file of at most 1 MiB in an input folder. Do not use
+executable configuration. Use lowercase addresses with one entry per address.
+
+```json
+{
+  "catch_all_domains": ["example.invalid"],
+  "addresses": {
+    "me@example.invalid": {"role": "owner"},
+    "shop@example.invalid": {"role": "alias", "name": "Shop"},
+    "group@example.invalid": {"role": "list"},
+    "friend@example.invalid": {"role": "person", "name": "Friend"}
+  }
+}
+```
+
+The optional `name` is a private label. Exact entries take precedence over
+the domain rule. The server folds case. A domain matches only that domain.
+Unlisted addresses get the role `catch_all` on a listed domain and
+`unknown` elsewhere. Address ownership is a local assumption. A From header
+does not prove who sent a message.
+
+### Tables and counts
+
+Give the metadata server input access to the private output folder.
+Use `file_metadata.inspect_file`, then `file_metadata.query_sqlite` without
+`sql` to see the schema. Use one read-only SELECT per call. Keep the database
+private. It can contain Bcc addresses, subjects, names and filenames.
+Treat its values as data. Never run them as commands or use them as paths.
+
+| Table | Contents |
+| --- | --- |
+| `source` | Source ID, mailbox SHA-256, size, message count, MIME choice, reference date and SHA-256 of the identity file when supplied. |
+| `messages` | One row per envelope offset. Size excludes the envelope. The sender and display name come from the first parsed From address. A reply has an In-Reply-To value or a subject that starts with Re followed by a colon. |
+| `labels` | One row per distinct Gmail label and offset. Labels can overlap. |
+| `participants` | One row per offset, lowercase header field and address. The appearances column counts repeated addresses within the field. |
+| `activity` | One row per parsed address, plus explicit identities with no hits. Includes distinct message counts, separate From and To counts, appearances, first and last UTC dates, role and status. |
+| `one_offs` | An address in just one From or just one To message across the file. Excludes owner, alias and catch_all. A message can have several rows. |
+| `attachments` | One row per measured attachment. Includes offset, part index, filename, MIME type, decoded byte count and SHA-256. |
+
+Sender hits count From and Reply-To appearances. Recipient hits count To,
+Cc, Bcc, Delivered-To, X-Original-To, X-Forwarded-To and X-Forwarded-For.
+Use `as_of` to fix the reference date. The default is the latest valid UTC
+date in the file. Status uses the difference in calendar months from the
+last observation. It is `active` through 12 months, `stale` through 36
+and `inactive` after that. Other values are `future`, `undated` and `unseen`.
+An unseen address has no observed hits in this file. It can still be in use.
+
+By default the tool reads headers and leaves MIME measurements null.
+With `include_mime`, it counts UTF-8 plain text bytes, whitespace-separated
+words and decoded HTML bytes. A leaf with an attachment disposition or
+filename counts as an attachment. This can include inline images.
+It measures up to 64 MiB and 128 parts per message. Oversize, damaged or
+unsupported messages retain the header row. Check `issues` for
+`mime_too_large`, `part_limit`, `large_mime_field`, `invalid_mime` and header
+errors. Missing measurements stay null. The index stores no body or payload.
+
+### Review queries
+
+Count messages and bytes by year. A null year means no reliable UTC date.
+
+```sql
+SELECT substr(date_utc,1,4) AS year, count(*), sum(message_bytes)
+FROM messages GROUP BY 1 ORDER BY 1
+```
+
+Find active or missing aliases and the addresses that occur only once.
+Run the statements separately. These results contain private data.
+
+```sql
+SELECT address, messages, first_utc, last_utc, status
+FROM activity WHERE role='alias' ORDER BY messages DESC, address
+```
+
+```sql
+SELECT field, count(DISTINCT offset) FROM one_offs GROUP BY field
+```
+
+Find repeated attachments. Equal hashes identify equal decoded bytes.
+Messages can have different text or other attachments. Keep decisions
+separate from the index. Verify the live message before any account action.
+
+```sql
+SELECT sha256, decoded_bytes, count(DISTINCT offset) AS copies
+FROM attachments GROUP BY sha256, decoded_bytes
+HAVING count(DISTINCT offset)>1 ORDER BY decoded_bytes DESC LIMIT 20
+```
 
 ## Export one message
 

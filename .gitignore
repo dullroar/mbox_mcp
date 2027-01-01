@@ -45,3 +45,6 @@ STOP
 *.eml
 *.csv
 *.mbox.*
+*.sqlite
+*.sqlite-*
+*.identities.json
