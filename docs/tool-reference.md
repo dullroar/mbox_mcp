@@ -158,13 +158,14 @@ Treat its values as data. Never run them as commands or use them as paths.
 
 | Table | Contents |
 | --- | --- |
-| `source` | Source ID, mailbox SHA-256, size, message count, MIME choice, reference date and SHA-256 of the identity file when supplied. |
+| `source` | Source ID, mailbox SHA-256, size, message count, MIME choice, reference date, SHA-256 of the identity file when supplied and comparison label. |
 | `messages` | One row per envelope offset. Size excludes the envelope. The sender and display name come from the first parsed From address. A reply has an In-Reply-To value or a subject that starts with Re followed by a colon. |
 | `labels` | One row per distinct Gmail label and offset. Labels can overlap. |
 | `participants` | One row per offset, lowercase header field and address. The appearances column counts repeated addresses within the field. |
 | `activity` | One row per parsed address, plus explicit identities with no hits. Includes distinct message counts, separate From and To counts, appearances, first and last UTC dates, role and status. |
 | `one_offs` | An address in just one From or just one To message across the file. Excludes owner, alias and catch_all. A message can have several rows. |
 | `attachments` | One row per measured attachment. Includes offset, part index, filename, MIME type, decoded byte count and SHA-256. |
+| `fingerprints` | One row per successful comparison input. Includes the offset, three hashes and flags for quotes and reply headers. |
 
 Sender hits count From and Reply-To appearances. Recipient hits count To,
 Cc, Bcc, Delivered-To, X-Original-To, X-Forwarded-To and X-Forwarded-For.
@@ -182,6 +183,45 @@ It measures up to 64 MiB and 128 parts per message. Oversize, damaged or
 unsupported messages retain the header row. Check `issues` for
 `mime_too_large`, `part_limit`, `large_mime_field`, `invalid_mime` and header
 errors. Missing measurements stay null. The index stores no body or payload.
+
+### Compare messages with one label
+
+Set `compare_label` to an exact, case-sensitive Gmail label of 1 to 256
+characters. For example, use `Sent` to inspect possible repeat sends.
+This option measures MIME parts for that label only. Set `include_mime`
+to true as well to measure the rest of the mailbox. Only the selected
+label gets fingerprints. The tool returns a count. Keep the hashes private.
+
+- `body_sha256` covers the ordered non-attachment parts. It uses the
+  media type, character set and SHA-256 of each transfer-decoded payload.
+- `text_sha256` uses the same parts. For plain text and HTML, it decodes
+  characters and collapses whitespace. For HTML, it keeps text and selected
+  attributes such as link targets, image sources and alternative text.
+  It can miss changes in layout, markup and other attributes. Check those
+  messages separately. The parser does not load external resources.
+- `files_sha256` covers each attachment name, media type, decoded size and
+  SHA-256. File order can change. Repeated files count each time.
+- `has_quote` flags common quote and forward markers. It can miss a reply.
+  `has_references` records a References header. `direct_parent` requires one
+  In-Reply-To header and either no References or a single matching header.
+  Check the parent ID and sender. A direct parent can be part of a conversation.
+
+The comparison limit is 1 MiB of decoded non-attachment data per message.
+The tool omits a fingerprint on a MIME error, `comparison_limit` or
+`invalid_comparison`. Do not treat missing evidence as a match.
+
+Find groups to review. A match does not authorize deletion. Check the
+earliest UTC date, sender, recipient sets, message IDs and reply history.
+Count each later message once when you estimate the total size.
+
+```sql
+SELECT subject, min(date_utc) AS first_utc, count(*) AS copies,
+       sum(message_bytes) AS total_bytes
+FROM messages JOIN fingerprints USING(offset)
+WHERE issues='' AND has_quote=0 AND date_utc IS NOT NULL
+GROUP BY sender,subject,body_sha256,files_sha256
+HAVING count(*)>1 ORDER BY total_bytes DESC LIMIT 20
+```
 
 ### Review queries
 

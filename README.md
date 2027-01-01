@@ -84,6 +84,10 @@ message sizes. You can supply private JSON identity rules for owners, aliases,
 people and mailing lists. Keep them outside the checkout.
 
 Set `include_mime` to true to measure text and hash decoded attachments.
+To compare messages with one exact label, set `compare_label` to that label.
+For example, use `Sent` to compare outgoing messages. This measures the
+selected messages even when `include_mime` is false. The index stores separate
+hashes for bodies, normalized text with links and sets of attached files.
 This reads full messages and can take several minutes. The index contains
 private headers and attachment names. It contains no body text or attachment
 data. Use `file_metadata.query_sqlite` on the closed file. See the

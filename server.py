@@ -80,6 +80,7 @@ def capabilities() -> dict[str, Any]:
                 review_index=dict(max_bytes=mail_index.INDEX_BYTES, max_messages=mail_index.INDEX_MESSAGES,
                                   database_bytes=mail_index.DATABASE_BYTES, identity_bytes=mail_index.IDENTITY_BYTES,
                                   mime_bytes=mail_index.MIME_BYTES, mime_parts=mail_index.MIME_PARTS,
+                                  comparison_body_bytes=mail_index.COMPARE_BYTES,
                                   address_fields=list(mail.ADDRESS_FIELDS)),
                 attachment_suffixes=sorted(set(_TYPES.values()) | {".bin"}),
                 handoff=["export_eml", "inspect_eml", "export_attachment", "metadata.inspect_file"])
@@ -179,12 +180,15 @@ def export_metadata_csv(path: FilePath, output_path: FilePath, cursor: Cursor | 
 @fs.scoped
 def export_review_index(path: FilePath, output_path: FilePath,
                         identities_path: FilePath | None = None, include_mime: StrictBool = False,
-                        as_of: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None
+                        as_of: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None,
+                        compare_label: Annotated[str, Field(min_length=1, max_length=256)] | None = None
                         ) -> dict[str, Any]:
     """Build one private .sqlite snapshot of the whole mailbox for metadata.query_sqlite.
     Includes Subject, Bcc, labels, reply and list fields, address activity and one-offs.
     Optionally supply local identity rules (.json) and an ISO reference date. Set
-    include_mime to measure bodies and hash attachments. Large jobs can take minutes.
+    include_mime to measure all bodies and hash attachments. Set compare_label to
+    measure and fingerprint mail with that exact label even if include_mime is false.
+    Fingerprints are review hints. Large jobs can take minutes.
     Returns counts, dates and job details. No mail text, overwrites or Gmail actions."""
     rules = None
     if identities_path is not None:
@@ -195,7 +199,7 @@ def export_review_index(path: FilePath, output_path: FilePath,
             if len(rules) != length:
                 raise mail.MailError("source_changed")
     with _stage(output_path, ".sqlite") as dest, _source(path) as (stream, size, source_id):
-        result = mail_index.build(stream, size, source_id, dest.name, rules, include_mime, as_of)
+        result = mail_index.build(stream, size, source_id, dest.name, rules, include_mime, as_of, compare_label)
     return dict(result, output_path=output_path)
 
 
