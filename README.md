@@ -37,7 +37,12 @@ absolute paths on the machine that runs the server. On Windows, use
 }
 ```
 
-Use `list_roots` to check actual grants and `capabilities` to check limits.
+Use `mbox.list_roots` to check grants and `mbox.capabilities` to check limits.
+For a whole mailbox index, check that the client lists
+`mbox.export_review_index` and the server reports `review_index` limits.
+If either is missing, check the registered interpreter and server paths,
+restart the server and refresh discovery.
+
 For multiple directories use the native path separator, a colon on Unix or a
 semicolon on Windows. For a container, build with `docker build -t mbox-mcp .`
 and run with `docker run --rm -i --network none -v /data/takeout:/input:ro -v /data/private/mail-review:/output mbox-mcp`.
@@ -61,11 +66,10 @@ The container user needs read access to the input and write access to the output
    those values, the original path and a new local EML destination. Check the
    byte count and SHA-256 of the saved file. Treat message text and attachments
    as untrusted. Keep the mailbox as the preservation copy.
-6. With an input grant for the EML file, call `mbox.inspect_eml`. Pass its
-   EML `source_id`, the attachment `index`, the EML path and a new
-   `output_path` to `mbox.export_attachment`. Use the suggested suffix.
-   Verify the exported bytes and inspect the new file with
-   `metadata.inspect_file` under a permitted input root.
+6. For an EML of up to 8 MiB, check that the export folder has an input
+   grant. Call `mbox.inspect_eml`. Its `source_id` must match the `sha256`
+   from `mbox.export_eml`. Follow the [attachment handoff](docs/tool-reference.md#private-attachment-handoff)
+   to export and check the selected part.
 
 ```json
 {"path":"Mail.mbox","input_root":"/data/takeout","max_messages":1000}
@@ -73,11 +77,12 @@ The container user needs read access to the input and write access to the output
 
 See the [tool reference](docs/tool-reference.md) for envelope support, page
 limits and failure cases. Use the pair of server and tool names when routing.
-Both metadata and mbox have a tool named `export_metadata_csv`.
+Use `mbox.export_metadata_csv` for mail. The separate
+`file_metadata.export_metadata_csv` tool works with file metadata.
 
 ## Review a complete mailbox
 
-Call `export_review_index` once for a local `.sqlite` file. It counts addresses
+Call `mbox.export_review_index` once for a local `.sqlite` file. It counts addresses
 across the whole mailbox, including addresses that occur on different pages.
 It records labels, list and reply headers, one-time correspondents and exact
 message sizes. You can supply private JSON identity rules for owners, aliases,
@@ -90,7 +95,8 @@ selected messages even when `include_mime` is false. The index stores separate
 hashes for bodies, normalized text with links and sets of attached files.
 This reads full messages and can take several minutes. The index contains
 private headers and attachment names. It contains no body text or attachment
-data. Use `file_metadata.query_sqlite` on the closed file. See the
+data. On the closed file, call `file_metadata.inspect_file` and then
+`file_metadata.query_sqlite` without `sql` to check the schema. See the
 [limits, rules and sample queries](docs/tool-reference.md#review-a-whole-mailbox).
 
 ## The local archive suite
