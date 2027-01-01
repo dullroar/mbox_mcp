@@ -162,7 +162,7 @@ class MailTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db:
             self.assertEqual(db.execute("SELECT * FROM source").fetchone(),
                              (result["source_id"], result["mbox_sha256"], self.path.stat().st_size, 3, 0, "2026-01-01",
-                              hashlib.sha256(data).hexdigest()))
+                              hashlib.sha256(data).hexdigest(), None))
             self.assertEqual(db.execute("SELECT field,address FROM one_offs").fetchall(),
                              [("to", "group@example.invalid")])
             self.assertEqual(db.execute("SELECT role,name,to_messages,months_since,status FROM activity "
@@ -203,6 +203,61 @@ class MailTests(unittest.TestCase):
             self.assertNotIn(private, path.read_bytes())
         self.assertEqual(list(self.out.iterdir()), [path])
         self.assertFalse((self.base / "a.pdf").exists())
+
+    def test_compare_only_one_label_and_retain_all_alternatives_links_and_files(self):
+        from email.message import EmailMessage
+
+        def sample(*, label="Sent", plain="private words", link="one", tag="p",
+                   files=(b"a", b"b"), parent="", refs=""):
+            item = EmailMessage()
+            item["X-Gmail-Labels"] = label
+            if parent:
+                item["In-Reply-To"] = parent
+            if refs:
+                item["References"] = refs
+            item.set_content(plain)
+            item.add_alternative(f'<{tag}><a href="/{link}">private link</a></{tag}>', subtype="html")
+            for data in files:
+                item.add_attachment(data, maintype="application", subtype="pdf", filename="file.pdf")
+            return UNIX + item.as_bytes()
+
+        self.path.write_bytes(b"".join([
+            sample(), sample(files=(b"b", b"a"), parent="<a>", refs="<a>"),
+            sample(tag="div", parent="<a>", refs="<b> <a>"), sample(plain="private edits"),
+            sample(link="two"), sample(files=(b"a", b"a", b"b")), sample(files=(b"a", b"c")),
+            sample(tag="blockquote"), sample(plain="> quoted"), sample(label="sent"),
+        ]))
+        result = server.export_review_index(self.path.name, "out.sqlite", compare_label="Sent")
+        self.assertEqual(result["fingerprints"], 9)
+        path = self.out / "out.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT compare_label FROM source").fetchone(), ("Sent",))
+            self.assertEqual(db.execute("SELECT count(attachment_count) FROM messages").fetchone(), (9,))
+            rows = db.execute("SELECT body_sha256,text_sha256,files_sha256,has_quote,"
+                              "has_references,direct_parent FROM fingerprints ORDER BY offset").fetchall()
+        self.assertEqual(rows[0][:3], rows[1][:3])
+        self.assertEqual([row[4:] for row in rows[:3]], [(0, 0), (1, 1), (1, 0)])
+        self.assertNotEqual(rows[0][0], rows[2][0])
+        self.assertEqual(rows[0][1], rows[2][1])
+        self.assertEqual(len({rows[i][1] for i in (0, 3, 4)}), 3)
+        self.assertEqual(len({rows[i][2] for i in (0, 5, 6)}), 3)
+        self.assertEqual([row[3] for row in rows], [0] * 7 + [1, 1])
+        for private in (b"private words", b"private link", b"/one"):
+            self.assertNotIn(private, path.read_bytes())
+            self.assertNotIn(private.decode(), json.dumps(result))
+
+    def test_comparison_skips_bad_text_and_large_bodies_and_counts_unnamed_parts(self):
+        prefix = UNIX + b"X-Gmail-Labels: Sent\n"
+        self.path.write_bytes(prefix + b"Content-Type: text/html; charset=utf-8\n\n\xff\n"
+                              + prefix + b"\nlong message\n" + prefix + b"Content-Type: image/png\n\nx\n"
+                              + prefix + b"Content-Type: image/png\n\ny\n")
+        with patch.object(mail_index, "COMPARE_BYTES", 8):
+            result = server.export_review_index(self.path.name, "out.sqlite", compare_label="Sent")
+        self.assertEqual(result["fingerprints"], 2)
+        self.assertEqual(result["issues"], {"undated": 4, "invalid_comparison": 1, "comparison_limit": 1})
+        with closing(sqlite3.connect(self.out / "out.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT count(DISTINCT text_sha256) FROM fingerprints").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT count(attachment_count) FROM messages").fetchone(), (4,))
 
     def test_index_unknown_mime_metrics_and_local_errors(self):
         damaged = (b"Content-Type: application/pdf\nContent-Disposition: attachment\n"
@@ -401,11 +456,14 @@ class MailTests(unittest.TestCase):
                 self.assertEqual((await call("capabilities"))["inputs"], 1)
                 args = dict(path=self.path.name, input_root=str(self.inp), output_root=str(self.out))
                 page = await call("inspect_mbox", **args, max_messages=1)
-                report = await call("export_review_index", **args, output_path="mail.sqlite", include_mime=True)
+                report = await call("export_review_index", **args, output_path="mail.sqlite", include_mime=True,
+                                    compare_label="Important")
                 self.assertEqual(report["messages"], 2)
+                self.assertEqual(report["fingerprints"], 1)
                 self.assertEqual(report["source_id"], page["source_id"])
                 self.assertNotIn("example.invalid", str(report))
-                for invalid in (dict(include_mime="false"), dict(as_of="yesterday"), dict(overwrite=True)):
+                for invalid in (dict(include_mime="false"), dict(as_of="yesterday"), dict(overwrite=True),
+                                dict(compare_label=""), dict(compare_label="x" * 257)):
                     error = await client.call_tool("export_review_index", {**args, "output_path": "bad.sqlite", **invalid})
                     self.assertTrue(error.is_error)
                     self.assertIn("invalid_argument", error.content[0].text)
