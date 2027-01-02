@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -41,6 +42,30 @@ SECOND = (
 )
 MAILBOX = TAKEOUT + FIRST + UNIX + SECOND
 OFFSET = len(TAKEOUT + FIRST)
+
+
+# Keep client and server diagnostics out of the middle of unittest result lines.
+# Replay them when the module finishes, even after a failure.
+_diagnostics = sys.stderr
+
+
+def setUpModule():
+    global _diagnostics
+    _diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace", buffering=1)
+
+    def replay():
+        global _diagnostics
+        with _diagnostics as log:
+            _diagnostics = sys.stderr
+            log.seek(0)
+            for line in log:
+                sys.stderr.write(line)
+
+    unittest.addModuleCleanup(replay)
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stderr:
+            previous = handler.setStream(_diagnostics)
+            unittest.addModuleCleanup(handler.setStream, previous)
 
 
 class MailTests(unittest.TestCase):
@@ -437,7 +462,7 @@ class MailTests(unittest.TestCase):
         async def exercise():
             params = StdioServerParameters(command=sys.executable, args=[str(Path(server.__file__).resolve())],
                                            env=self.roots)
-            async with stdio_client(params) as streams, ClientSession(*streams) as client:
+            async with stdio_client(params, errlog=_diagnostics) as streams, ClientSession(*streams) as client:
                 info = await client.initialize()
                 self.assertEqual(info.server_info.name, "mbox_mcp")
                 names = {tool.name for tool in (await client.list_tools()).tools}
@@ -932,7 +957,7 @@ class SuiteDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 command=sys.executable, args=[str(Path(server.__file__).resolve())],
                 env=dict(MBOX_MCP_INPUT_ROOTS=root, MBOX_MCP_OUTPUT_ROOTS=root),
             )
-            async with asyncio.timeout(25), stdio_client(params) as streams, ClientSession(*streams) as client:
+            async with asyncio.timeout(25), stdio_client(params, errlog=_diagnostics) as streams, ClientSession(*streams) as client:
                 info = await client.initialize()
                 yield client, info.protocol_version, root
 
