@@ -1037,6 +1037,336 @@ class SuiteDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                                  dict(self.EXAMPLE["pagination"]["expired"], warnings=[warning]))
 
 
+class SuiteHandoffTests(unittest.TestCase):
+    # Keep the example usable without the plan folder or a metadata server.
+    HANDOFF = {
+        "producer": {
+            "id": "make", "server": "mbox", "tool": "export_review_index",
+            "request": {
+                "contract_version": 1,
+                "options": {},
+                "inputs": {"source": {"path": "box.mbox"}},
+                "outputs": {"destination": {"path": "review.sqlite"}},
+            },
+        },
+        "arguments": {"path": "box.mbox", "output_path": "review.sqlite"},
+        "verified_file": "review.sqlite",
+        "consumer": {
+            "id": "check", "server": "file_metadata", "tool": "query_sqlite",
+            "request": {
+                "contract_version": 1,
+                "options": {"sql": "SELECT count(*) AS total FROM messages"},
+                "inputs": {"source": {"$file": "make", "path": "review.sqlite"}},
+            },
+        },
+        "consumer_arguments": {"sql": "SELECT count(*) AS total FROM messages", "path": "review.sqlite"},
+        "consumer_schema_digest": "0458ac717e8a939435c3d14814bf05f8329a17dd35d88d099165e067f94fe6b8",
+    }
+
+    def setUp(self):
+        MailTests.setUp(self)
+        self.path = self.path.rename(self.inp / "box.mbox")
+        self.index = self.out / self.HANDOFF["verified_file"]
+        self.consumer_roots = [self.out]
+        self.calls = []
+
+    def _arguments(self, tool, request):
+        descriptor = server.DESCRIPTORS[tool]
+        self.assertEqual(descriptor, SuiteDiscoveryTests.OPERATIONS[tool])
+        self.assertEqual(request["contract_version"], 1)
+        args = request["options"].copy()
+        self.assertTrue(args.keys() <= {option["field"] for option in descriptor["options"]})
+        for group in ("inputs", "outputs"):
+            roles = request.get(group, {})
+            for binding in descriptor[group]:
+                role = binding["role"]
+                if binding["required"] or role in roles:
+                    args[binding["field"]] = roles[role]["path"]
+        return args
+
+    def _pages(self, tool):
+        continuation = server.DESCRIPTORS[tool]["continuation"]
+        self.assertEqual(continuation["query"], "same_selection")
+        request = {"contract_version": 1, "inputs": {"source": {"path": self.path.name}},
+                   "options": {"max_messages": 1}}
+        pages = []
+        seen = set()
+        for number in range(2):
+            if tool == "export_metadata_csv":
+                request["outputs"] = {"destination": {"path": f"page-{number}.csv"}}
+                page = server.export_metadata_csv(**self._arguments(tool, request))
+            else:
+                page = server.inspect_mbox(**self._arguments(tool, request))
+            if pages and page["source_id"] != pages[0]["source_id"]:
+                raise ValueError("source_changed")
+            pages.append(page)
+            cursor = page[continuation["next"]]
+            if cursor is None:
+                return pages
+            if cursor in seen:
+                raise ValueError("repeated_cursor")
+            seen.add(cursor)
+            request["options"][continuation["field"]] = cursor
+        self.fail("unexpected_continuation")
+
+    def test_single_message_pages(self):
+        summaries = self._pages("inspect_mbox")
+        exports = self._pages("export_metadata_csv")
+        self.assertEqual([p["messages"] for p in summaries], [1, 1])
+        self.assertEqual([p["rows"] for p in exports], [1, 1])
+        for i, (summary, page) in enumerate(zip(summaries, exports, strict=True)):
+            name = f"page-{i}.csv"
+            self.assertTrue(page == dict(summary, output_path=name, rows=1))
+            with (self.out / name).open(encoding="utf-8", newline="") as stream:
+                row, = csv.DictReader(stream)
+            self.assertTrue(row["source_id"] == summary["source_id"])
+            self.assertTrue(int(row["offset"]) == (0, OFFSET)[i])
+        self.assertEqual(len(list(self.out.iterdir())), 2)
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_stop_on_bad_continuation(self):
+        first = server.inspect_mbox(self.path.name, max_messages=1)
+        self.assertTrue(bool(first["next_cursor"]))
+        for code, second in (("repeated_cursor", first),
+                             ("source_changed", dict(first, source_id="0" * 64, next_cursor=None))):
+            with patch.object(server, "inspect_mbox", side_effect=[first, second]) as inspect:
+                with self.assertRaisesRegex(ValueError, code):
+                    self._pages("inspect_mbox")
+                self.assertEqual(inspect.call_count, 2)
+                self.assertTrue(inspect.call_args.kwargs == {
+                    "path": self.path.name, "max_messages": 1, "cursor": first["next_cursor"]})
+        other = self.inp / "other.mbox"
+        other.write_bytes(MAILBOX)
+        with self.assertRaisesRegex(mail.MailError, "source_changed"):
+            server.export_metadata_csv(other.name, "stale.csv", cursor=first["next_cursor"], max_messages=1)
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == other.read_bytes() == MAILBOX)
+
+    def test_message_and_part_use_distinct_identities(self):
+        from email.message import EmailMessage
+
+        message = EmailMessage()
+        message.set_content("SECRET BODY")
+        payload = b"private data"
+        message.add_attachment(payload, maintype="application", subtype="pdf", filename="../secret.pdf")
+        raw = message.as_bytes()
+        source = TAKEOUT + FIRST + UNIX + raw
+        self.path.write_bytes(source)
+        self._pages("export_metadata_csv")
+        with (self.out / "page-1.csv").open(encoding="utf-8", newline="") as stream:
+            row, = csv.DictReader(stream)
+        args = self._arguments("export_eml", {
+            "contract_version": 1, "inputs": {"source": {"path": self.path.name}},
+            "outputs": {"destination": {"path": "selected.eml"}},
+            "options": {"source_id": row["source_id"], "offset": int(row["offset"])},
+        })
+        self.assertTrue(args["offset"] == OFFSET)
+        with self.assertRaisesRegex(mail.MailError, "invalid_offset"):
+            server.export_eml(**dict(args, offset=OFFSET + 1))
+        with self.assertRaisesRegex(mail.MailError, "source_changed"):
+            server.export_eml(**dict(args, source_id=hashlib.sha256(raw).hexdigest()))
+        self.assertEqual(len(list(self.out.iterdir())), 2)
+        exported = server.export_eml(**args)
+        eml = self.out / args["output_path"]
+        self.assertTrue(eml.read_bytes() == raw)
+        self.assertTrue(exported["sha256"] == hashlib.sha256(raw).hexdigest())
+        with patch.dict(os.environ, MBOX_MCP_INPUT_ROOTS=str(self.out)):
+            facts = server.inspect_eml(**self._arguments("inspect_eml", {
+                "contract_version": 1, "inputs": {"source": {"path": eml.name}}, "options": {},
+            }))
+            self.assertTrue(facts["source_id"] == exported["sha256"] != row["source_id"])
+            self.assertFalse("secret" in str(facts).lower())
+            part, = facts["attachments"]
+            self.assertGreater(part["index"], 0)
+            args = self._arguments("export_attachment", {
+                "contract_version": 1, "inputs": {"source": {"path": eml.name}},
+                "outputs": {"destination": {"path": "selected.pdf"}},
+                "options": {"source_id": facts["source_id"], "index": part["index"]},
+            })
+            with self.assertRaisesRegex(mail.MailError, "source_changed"):
+                server.export_attachment(**dict(args, source_id=row["source_id"]))
+            with self.assertRaisesRegex(mail.MailError, "invalid_index"):
+                server.export_attachment(**dict(args, index=127))
+            self.assertEqual(len(list(self.out.iterdir())), 3)
+            saved = server.export_attachment(**args)
+        self.assertTrue(saved == dict(part, output_path="selected.pdf"))
+        self.assertTrue((self.out / "selected.pdf").read_bytes() == payload)
+        self.assertTrue(saved["sha256"] == hashlib.sha256(payload).hexdigest())
+        self.assertTrue(eml.read_bytes() == raw and self.path.read_bytes() == source)
+
+    def _check_grants(self):
+        roots = server.list_roots()
+        if (roots["input_roots"] != [str(self.inp)] or str(self.out) not in roots["output_roots"]
+                or self.consumer_roots != [self.out]):
+            raise ValueError("denied")
+
+    def _inspect_index(self):
+        if any(os.path.lexists(str(self.index) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("sidecar")
+        if self.index.is_symlink() or not self.index.is_file() or self.index.stat().st_nlink != 1:
+            raise ValueError("invalid_file")
+        return {"producer": self.HANDOFF["producer"]["id"], "path": self.HANDOFF["verified_file"],
+                "size": self.index.stat().st_size, "sha256": hashlib.sha256(self.index.read_bytes()).hexdigest()}
+
+    def _produce(self):
+        self._check_grants()
+        producer = self.HANDOFF["producer"]
+        self.assertEqual((producer["server"], producer["tool"]), ("mbox", "export_review_index"))
+        self.assertIsNone(server.DESCRIPTORS[producer["tool"]]["continuation"])
+        args = self._arguments(producer["tool"], producer["request"])
+        self.assertEqual(args, self.HANDOFF["arguments"])
+        self.assertEqual(args["output_path"], self.HANDOFF["verified_file"])
+        self.assertFalse(os.path.lexists(self.index))
+
+        # Hold the writer connection so garbage collection cannot hide a missing close.
+        connections = []
+        connect = sqlite3.connect
+
+        def track_writer(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            connections.append(db)
+            return db
+
+        with patch.object(sqlite3, "connect", side_effect=track_writer):
+            result = server.export_review_index(**args)
+        self.assertTrue(bool(connections))
+        for db in connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        self.assertTrue(result["output_path"] == args["output_path"])
+        self.assertTrue(result["mbox_sha256"] == hashlib.sha256(MAILBOX).hexdigest())
+        self.assertEqual(result["size_bytes"], len(MAILBOX))
+        self.assertEqual(result["messages"], 2)
+        self.assertFalse("next_cursor" in result)
+        self.assertTrue(list(self.out.iterdir()) == [self.index])
+        return result, self._inspect_index()
+
+    def _query_sqlite(self, route, arguments):
+        self.calls.append((route, arguments))
+        path = self.consumer_roots[0] / arguments["path"]
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            cursor = db.execute(arguments["sql"])
+            self.assertEqual([column[0] for column in cursor.description], ["total"])
+            (total,), = cursor.fetchall()
+        return {"total": total}
+
+    def _consume(self, receipt, *, schema_digest, status="ok", item="ok", consumer=None):
+        self._check_grants()
+        if status != "ok" or item != "ok":
+            raise ValueError("incomplete")
+        if consumer is None:
+            consumer = self.HANDOFF["consumer"]
+        route = (consumer["server"], consumer["tool"])
+        request = consumer["request"]
+        if (route != ("file_metadata", "query_sqlite") or request["contract_version"] != 1
+                or schema_digest != self.HANDOFF["consumer_schema_digest"]):
+            raise ValueError("contract_changed")
+        if receipt is None:
+            raise ValueError("missing_receipt")
+        if request["inputs"] != {"source": {"$file": receipt["producer"], "path": receipt["path"]}}:
+            raise ValueError("wrong_reference")
+        if receipt != self._inspect_index():
+            raise ValueError("stale_receipt")
+        arguments = {"path": receipt["path"], **request["options"]}
+        if arguments != self.HANDOFF["consumer_arguments"]:
+            raise ValueError("wrong_arguments")
+        return self._query_sqlite(route, arguments)
+
+    def test_review_index_handoff(self):
+        first = server.inspect_mbox(self.path.name, max_messages=1)
+        self.assertEqual(first["messages"], 1)
+        self.assertTrue(bool(first["next_cursor"]))
+        result, receipt = self._produce()
+        self.assertTrue(result["source_id"] == first["source_id"])
+        counts = self._consume(receipt, schema_digest=self.HANDOFF["consumer_schema_digest"])
+        self.assertEqual(counts, {"total": 2})
+        self.assertEqual(counts["total"], result["messages"])
+        expected = self.HANDOFF["consumer"]
+        self.assertTrue(self.calls == [((expected["server"], expected["tool"]), self.HANDOFF["consumer_arguments"])])
+        self.assertTrue(self._inspect_index() == receipt)
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_reject_unverified_index_before_query(self):
+        _, receipt = self._produce()
+        consumer = self.HANDOFF["consumer"]
+        request = consumer["request"]
+        reference = request["inputs"]["source"]
+
+        def reject(code, proof=receipt, **changes):
+            kwargs = {"schema_digest": self.HANDOFF["consumer_schema_digest"], **changes}
+            with self.assertRaisesRegex(ValueError, f"^{code}$"):
+                self._consume(proof, **kwargs)
+            self.assertEqual(len(self.calls), 0)
+            self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+        reject("missing_receipt", None)
+        reject("incomplete", status="partial")
+        reject("incomplete", item="failed")
+        reject("contract_changed", schema_digest="0" * 64)
+        reject("contract_changed", consumer=dict(consumer, server="mbox"))
+        reject("contract_changed", consumer=dict(consumer, tool="inspect_file"))
+        reject("wrong_arguments", consumer=dict(consumer, request=dict(request, options={"sql": "SELECT 1"})))
+        options = dict(request["options"], path="other.sqlite")
+        reject("wrong_arguments", consumer=dict(consumer, request=dict(request, options=options)))
+        for change in ({"$file": "other"}, {"path": "other.sqlite"}):
+            inputs = {"source": {**reference, **change}}
+            reject("wrong_reference", consumer=dict(consumer, request=dict(request, inputs=inputs)))
+        reject("stale_receipt", dict(receipt, size=receipt["size"] + 1))
+        reject("stale_receipt", dict(receipt, sha256="0" * 64))
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(self.index) + suffix)
+            sidecar.touch()
+            reject("sidecar")
+            sidecar.unlink()
+        with patch.dict(os.environ, MBOX_MCP_OUTPUT_ROOTS=str(self.inp)):
+            reject("denied")
+        for roots in ([], [self.inp], [self.out, self.inp]):
+            with patch.object(self, "consumer_roots", roots):
+                reject("denied")
+        self.assertTrue(self._inspect_index() == receipt)
+        # A same-size replacement must fail even with the original receipt.
+        data = self.index.read_bytes()
+        self.index.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        reject("stale_receipt")
+
+    def test_require_grants_before_index_export(self):
+        with patch.object(server, "export_review_index") as export:
+            with patch.dict(os.environ, MBOX_MCP_INPUT_ROOTS=os.pathsep.join(map(str, (self.inp, self.out)))):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            with patch.dict(os.environ, MBOX_MCP_OUTPUT_ROOTS=str(self.inp)):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            with patch.object(self, "consumer_roots", []):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            export.assert_not_called()
+        self.assertEqual(len(self.calls), 0)
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_index_source_change_and_publication_race(self):
+        # Simulate a new identity at the post-read check. Keep the mail intact.
+        with patch.object(server, "_identity", side_effect=["1" * 64, "2" * 64]):
+            with self.assertRaisesRegex(mail.MailError, "source_changed"):
+                self._produce()
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+        publish = fs.publish
+
+        def race(staged, target):
+            target.write_bytes(b"keep")
+            publish(staged, target)
+
+        with patch.object(fs, "publish", side_effect=race):
+            with self.assertRaisesRegex(mail.MailError, "conflict"):
+                self._produce()
+        self.assertTrue(list(self.out.iterdir()) == [self.index])
+        self.assertTrue(self.index.read_bytes() == b"keep")
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+        self.assertEqual(len(self.calls), 0)
+
+
 class StreamTests(unittest.TestCase):
     def test_chunk_seams_and_long_unbroken_body(self):
         for chunk_size in (32, 60, OFFSET, OFFSET + 5, OFFSET + len(UNIX) - 1, len(MAILBOX)):
