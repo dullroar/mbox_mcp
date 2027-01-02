@@ -1,6 +1,6 @@
 ---
 id: 01-discovery
-status: pending
+status: done
 depends_on: []
 touches:
   - plans/AGENTS.md
@@ -12,9 +12,9 @@ lane: none
 requirements: [R1]
 gate: python3 scripts/build_indexes.py && python3 scripts/check_context.py && .venv/bin/python -m unittest -v test_mail.SuiteDiscoveryTests test_mail.MailTests.test_real_stdio
 test_level: full
-claimed_by: ""
-claimed_at: ""
-evidence: "2027-01-01 at 06108bd1b108c3f4dc4f35d7169bac7f6a0c8ea9. Gate exit 0. Seven tests ran with no skips. See Evidence for the sandbox timeout and repeat run."
+claimed_by: codex cli-default
+claimed_at: "2027-01-02T02:39:35Z"
+evidence: gate passed 2027-01-02 at tree f43bae4f3dcc (driver-verified)
 ---
 
 # Serve Mailbox discovery without changing old calls
