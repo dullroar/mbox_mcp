@@ -10,15 +10,18 @@ import tempfile
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, StrictBool, ValidationError
 
 import mail_index
 import mail_scan as mail
 import mcp_fs_policy as fs
+import suite_advertise
+from suite_descriptors import DESCRIPTORS
 
 FilePath = Annotated[str, Field(min_length=1, max_length=4096)]
 Source = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -34,6 +37,9 @@ class MailServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         tool = self._tool_manager.get_tool(name)
         args = arguments or {}
+        # Only the empty call is legacy. Check raw values before SDK coercion.
+        if name == "capabilities" and arguments != {} and not suite_advertise.valid_request(arguments):
+            raise ToolError("invalid_argument")
         if tool is None or set(args) - set(tool.parameters.get("properties", {})):
             raise ToolError("invalid_argument")
         for key, spec in fs.properties().items():
@@ -69,7 +75,28 @@ def list_roots() -> dict[str, Any]:
     return fs.list_roots(inputs=_roots(), outputs=_roots(True))
 
 
-@mcp.tool()
+@mcp.tool(name="capabilities")
+async def _capabilities(
+    ctx: Context,
+    contract_version: Literal[1] = None,
+    tool: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")] = None,
+    limit: Annotated[int, Field(ge=1, le=100)] = 20,
+    cursor: Annotated[str, Field(min_length=1, max_length=4096)] = None,
+) -> dict[str, Any]:
+    """Report mailbox limits and CSV columns. Set contract_version to 1 for tool discovery."""
+    if contract_version is None:
+        return capabilities()
+    query: dict[str, Any] = dict(contract_version=contract_version, limit=limit)
+    if tool is not None:
+        query["tool"] = tool
+    if cursor is not None:
+        query["cursor"] = cursor
+    schemas = {item.name: (item.input_schema, item.output_schema)
+               for item in await ctx.mcp_server.list_tools()}
+    protocol = ctx.protocol_version or suite_advertise.REVIEWED_PROTOCOL
+    return suite_advertise.page("mbox", DESCRIPTORS, schemas, protocol, query)
+
+
 def capabilities() -> dict[str, Any]:
     """Report the mailbox format, limits and CSV columns. Reads no mail."""
     return dict(inputs=1, format="mbox", max_messages=mail.MAX_MESSAGES,
