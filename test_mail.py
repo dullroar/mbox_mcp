@@ -5,12 +5,13 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -41,6 +42,30 @@ SECOND = (
 )
 MAILBOX = TAKEOUT + FIRST + UNIX + SECOND
 OFFSET = len(TAKEOUT + FIRST)
+
+
+# Keep client and server diagnostics out of the middle of unittest result lines.
+# Replay them when the module finishes, even after a failure.
+_diagnostics = sys.stderr
+
+
+def setUpModule():
+    global _diagnostics
+    _diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace", buffering=1)
+
+    def replay():
+        global _diagnostics
+        with _diagnostics as log:
+            _diagnostics = sys.stderr
+            log.seek(0)
+            for line in log:
+                sys.stderr.write(line)
+
+    unittest.addModuleCleanup(replay)
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stderr:
+            previous = handler.setStream(_diagnostics)
+            unittest.addModuleCleanup(handler.setStream, previous)
 
 
 class MailTests(unittest.TestCase):
@@ -437,7 +462,7 @@ class MailTests(unittest.TestCase):
         async def exercise():
             params = StdioServerParameters(command=sys.executable, args=[str(Path(server.__file__).resolve())],
                                            env=self.roots)
-            async with stdio_client(params) as streams, ClientSession(*streams) as client:
+            async with stdio_client(params, errlog=_diagnostics) as streams, ClientSession(*streams) as client:
                 info = await client.initialize()
                 self.assertEqual(info.server_info.name, "mbox_mcp")
                 names = {tool.name for tool in (await client.list_tools()).tools}
@@ -483,6 +508,888 @@ class MailTests(unittest.TestCase):
                 self.assertNotIn("private.mbox", str(denied))
 
         asyncio.run(asyncio.wait_for(exercise(), timeout=25))
+
+
+class SuiteDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    # Keep these public examples independent of the server and its installation path.
+    LEGACY = {
+        "inputs": 1,
+        "format": "mbox",
+        "max_messages": 100000,
+        "page_bytes": 268435456,
+        "max_message_bytes": 536870912,
+        "max_header_bytes": 262144,
+        "max_field_bytes": 8192,
+        "max_top_n": 50,
+        "page_unique_keys": 16384,
+        "csv_columns": [
+            "source_id",
+            "offset",
+            "message_bytes",
+            "date_utc",
+            "from",
+            "to",
+            "cc",
+            "bcc",
+            "labels",
+            "message_id",
+            "subject",
+            "issues",
+        ],
+        "overwrite": False,
+        "eml_bytes": 8388608,
+        "review_index": {
+            "max_bytes": 68719476736,
+            "max_messages": 1000000,
+            "database_bytes": 2147483648,
+            "identity_bytes": 1048576,
+            "mime_bytes": 67108864,
+            "mime_parts": 128,
+            "comparison_body_bytes": 1048576,
+            "address_fields": [
+                "from",
+                "to",
+                "cc",
+                "bcc",
+                "reply-to",
+                "delivered-to",
+                "x-original-to",
+                "x-forwarded-to",
+                "x-forwarded-for",
+            ],
+        },
+        "attachment_suffixes": [".bin", ".gif", ".gpx", ".heic", ".jpg", ".mp3", ".mp4", ".pdf", ".png", ".zip"],
+        "handoff": ["export_eml", "inspect_eml", "export_attachment", "metadata.inspect_file"],
+    }
+    OPERATIONS = {
+        "capabilities": {
+            "tool": "capabilities",
+            "action": "discover",
+            "subject": "mail.capabilities",
+            "meaning": "support",
+            "inputs": [],
+            "outputs": [],
+            "schema_digest": "87ae336551c7b2413f5853b5a7d4608faa971171abaa2dd0c97a8d0a922710e7",
+            "options": [
+                {"field": "contract_version", "type": "integer", "required": False},
+                {"field": "tool", "type": "string", "required": False},
+                {"field": "limit", "type": "integer", "required": False},
+                {"field": "cursor", "type": "string", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": False,
+            "probe": None,
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_attachment": {
+            "tool": "export_attachment",
+            "action": "export",
+            "subject": "mail.attachment",
+            "meaning": "attachment_file",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "message",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "09f42e41767a8efeaa987cba186037c2538a9fc33d470374d79022ead3e8aff6",
+            "options": [
+                {"field": "index", "type": "integer", "required": True},
+                {"field": "source_id", "type": "string", "required": True},
+            ],
+            "units": {"index": "part_index"},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_eml": {
+            "tool": "export_eml",
+            "action": "export",
+            "subject": "mail.message",
+            "meaning": "stored_message",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "1603d3b946f64b251204cad8ce66942a3c657196b08de43c0ce40876562c440b",
+            "options": [
+                {"field": "offset", "type": "integer", "required": True},
+                {"field": "source_id", "type": "string", "required": True},
+            ],
+            "units": {"offset": "bytes"},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_metadata_csv": {
+            "tool": "export_metadata_csv",
+            "action": "export",
+            "subject": "mailbox.metadata_csv",
+            "meaning": "header_csv_page",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "8750a90353ed87194e4b227d138d7e82b671429d883a513897c14c85ae22baa7",
+            "options": [
+                {"field": "cursor", "type": "string|null", "required": False},
+                {"field": "max_messages", "type": "integer", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_review_index": {
+            "tool": "export_review_index",
+            "action": "export",
+            "subject": "mailbox.index",
+            "meaning": "sqlite_snapshot",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "identities",
+                    "field": "identities_path",
+                    "kind": "file",
+                    "required": False,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "15e8dc8ffe44db35b78e2fe985044a130166732376790ffd88775dfd72bd8c73",
+            "options": [
+                {"field": "as_of", "type": "string|null", "required": False},
+                {"field": "compare_label", "type": "string|null", "required": False},
+                {"field": "include_mime", "type": "boolean", "required": False},
+            ],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 86400},
+            "native_only": None,
+            "details": {},
+        },
+        "inspect_eml": {
+            "tool": "inspect_eml",
+            "action": "inspect",
+            "subject": "mail.message",
+            "meaning": "attachment_index",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "message",
+                    "required": True,
+                },
+            ],
+            "outputs": [],
+            "schema_digest": "c7c59e18b78c3f48d5fc626a7977708a28a348b72662a75b000a69056d90b525",
+            "options": [],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "inspect_mbox": {
+            "tool": "inspect_mbox",
+            "action": "inspect",
+            "subject": "mail.mailbox",
+            "meaning": "page_summary",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [],
+            "schema_digest": "e5a2b9a30e626fc9b6766218ad02b347defa6b3fc564d506aad69b100d155be7",
+            "options": [
+                {"field": "cursor", "type": "string|null", "required": False},
+                {"field": "max_messages", "type": "integer", "required": False},
+                {"field": "top_n", "type": "integer", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "list_roots": {
+            "tool": "list_roots",
+            "action": "discover",
+            "subject": "mail.roots",
+            "meaning": "root_grants",
+            "inputs": [],
+            "outputs": [],
+            "schema_digest": "3eee68a994f38e2617d40afe093c2e6c5b15debdc3676f14eebf518678964ac1",
+            "options": [],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": None,
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 600},
+            "native_only": None,
+            "details": {},
+        },
+    }
+    EXAMPLE = {
+        "protocol": "2025-11-25",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "integer", "const": 1, "default": None},
+                "tool": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$", "default": None},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "cursor": {"type": "string", "minLength": 1, "maxLength": 4096, "default": None},
+            },
+        },
+        "output_schema": {"type": "object", "additionalProperties": True},
+        "request": {"contract_version": 1, "tool": "capabilities", "limit": 20},
+        "response": {
+            "contract_version": 1,
+            "server": "mbox",
+            "status": "ok",
+            "operations": [OPERATIONS["capabilities"]],
+            "next_cursor": None,
+            "warnings": [],
+        },
+        "pagination": {
+            "request": {"contract_version": 1, "limit": 1},
+            "order": [
+                "capabilities",
+                "export_attachment",
+                "export_eml",
+                "export_metadata_csv",
+                "export_review_index",
+                "inspect_eml",
+                "inspect_mbox",
+                "list_roots",
+            ],
+            "terminal": None,
+            "expired": {
+                "contract_version": 1,
+                "server": "mbox",
+                "status": "error",
+                "operations": [],
+                "next_cursor": None,
+                "warnings": ["stale_cursor"],
+            },
+        },
+    }
+
+    @staticmethod
+    def digest(tool, protocol):
+        data = json.dumps([tool.input_schema, tool.output_schema, protocol],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    @asynccontextmanager
+    async def session(self):
+        with tempfile.TemporaryDirectory() as root:
+            params = StdioServerParameters(
+                command=sys.executable, args=[str(Path(server.__file__).resolve())],
+                env=dict(MBOX_MCP_INPUT_ROOTS=root, MBOX_MCP_OUTPUT_ROOTS=root),
+            )
+            async with asyncio.timeout(25), stdio_client(params, errlog=_diagnostics) as streams, ClientSession(*streams) as client:
+                info = await client.initialize()
+                yield client, info.protocol_version, root
+
+    async def discover(self, client, request):
+        result = await client.call_tool("capabilities", request)
+        self.assertFalse(result.is_error, result.content)
+        self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+        return result.structured_content
+
+    async def test_stdio_contract_and_pages(self):
+        example = self.EXAMPLE
+        pages = example["pagination"]
+        async with self.session() as (client, protocol, root):
+            self.assertEqual(protocol, example["protocol"])
+            listing = (await client.list_tools()).tools
+            self.assertEqual(sorted(t.name for t in listing), pages["order"])
+            tools = {t.name: t for t in listing}
+            self.assertEqual(tools["capabilities"].input_schema, example["input_schema"])
+            self.assertEqual(tools["capabilities"].output_schema, example["output_schema"])
+            legacy = await self.discover(client, {})
+            self.assertEqual(json.dumps(legacy, sort_keys=True), json.dumps(self.LEGACY, sort_keys=True))
+            self.assertEqual(await self.discover(client, example["request"]), example["response"])
+
+            query = pages["request"].copy()
+            for index, name in enumerate(pages["order"]):
+                reply = await self.discover(client, query)
+                self.assertNotIn(root, str(reply))
+                self.assertEqual(self.digest(tools[name], protocol), self.OPERATIONS[name]["schema_digest"])
+                cursor = reply["next_cursor"]
+                self.assertEqual(reply, dict(example["response"], operations=[self.OPERATIONS[name]],
+                                             next_cursor=cursor))
+                if index + 1 < len(tools):
+                    self.assertIsInstance(cursor, str)
+                    self.assertTrue(cursor)
+                    query["cursor"] = cursor
+            self.assertIs(cursor, pages["terminal"])
+
+    async def test_negotiated_protocol(self):
+        with patch("mcp.client.session.LATEST_HANDSHAKE_VERSION", "2025-06-18"):
+            async with self.session() as (client, protocol, _):
+                self.assertEqual(protocol, "2025-06-18")
+                listing = (await client.list_tools()).tools
+                reply = await self.discover(client, {"contract_version": 1})
+                expected = [dict(self.OPERATIONS[t.name], schema_digest=self.digest(t, protocol))
+                            for t in sorted(listing, key=lambda t: t.name)]
+                self.assertEqual(reply, dict(self.EXAMPLE["response"], operations=expected))
+
+    async def test_invalid_requests(self):
+        async with self.session() as (client, _, root):
+            private = str(Path(root) / "private.mbox")
+            for args in ({"tool": "capabilities"}, {"limit": 20}, {"cursor": private},
+                         *({"contract_version": value} for value in (None, True, 1.0, "1", 0, 2, private)),
+                         *(dict(contract_version=1, limit=v) for v in (None, True, 1.0, "1", 0, 101)),
+                         *(dict(contract_version=1, tool=v) for v in (None, False, private, "", "a" * 65)),
+                         *(dict(contract_version=1, cursor=v) for v in (None, 1, "", "a" * 4097)),
+                         {"contract_version": 1, private: private}):
+                result = await client.call_tool("capabilities", args)
+                self.assertTrue(result.is_error)
+                self.assertIsNone(result.structured_content)
+                self.assertEqual([item.text for item in result.content], ["invalid_argument"])
+                self.assertNotIn(private, str(result))
+            reply = await self.discover(client, dict(contract_version=1, cursor=private))
+            self.assertEqual(reply, self.EXAMPLE["pagination"]["expired"])
+
+    async def test_cursor_scope_and_restart(self):
+        pages = self.EXAMPLE["pagination"]
+        async with self.session() as (client, _, _):
+            first = await self.discover(client, pages["request"])
+            query = dict(pages["request"], cursor=first["next_cursor"])
+            for change in ({"limit": 2}, {"tool": "export_attachment"}):
+                self.assertEqual(await self.discover(client, query | change), pages["expired"])
+            self.assertEqual((await self.discover(client, query))["operations"],
+                             [self.OPERATIONS["export_attachment"]])
+        async with self.session() as (client, _, _):
+            self.assertEqual(await self.discover(client, query), pages["expired"])
+
+    async def test_cursor_expires_without_native_probes(self):
+        pages = self.EXAMPLE["pagination"]
+        with (patch("suite_advertise.time") as clock, patch.object(server, "_path") as path,
+              patch.object(fs, "list_roots") as roots):
+            clock.monotonic.return_value = 100
+            first = await server.mcp.call_tool("capabilities", pages["request"])
+            query = dict(pages["request"], cursor=first.structured_content["next_cursor"])
+            clock.monotonic.return_value = 399
+            valid = await server.mcp.call_tool("capabilities", query)
+            self.assertEqual(valid.structured_content["status"], "ok")
+            clock.monotonic.return_value = 400
+            expired = await server.mcp.call_tool("capabilities", query)
+            self.assertEqual(expired.structured_content, pages["expired"])
+            path.assert_not_called()
+            roots.assert_not_called()
+
+    async def test_live_listing_and_schema_changes(self):
+        listing = await server.mcp.list_tools()
+        for change, warning in (({"name": "replacement"}, "listing_changed"),
+                                ({"input_schema": {"type": "string"}}, "contract_changed"),
+                                ({"output_schema": {"type": "string"}}, "contract_changed")):
+            changed = [t.model_copy(update=change) if t.name == "inspect_mbox" else t for t in listing]
+            with patch.object(server.mcp, "list_tools", return_value=changed):
+                result = await server.mcp.call_tool("capabilities", {"contract_version": 1})
+                self.assertEqual(result.structured_content,
+                                 dict(self.EXAMPLE["pagination"]["expired"], warnings=[warning]))
+
+
+class SuiteHandoffTests(unittest.TestCase):
+    # Keep the example usable without the plan folder or a metadata server.
+    HANDOFF = {
+        "producer": {
+            "id": "make", "server": "mbox", "tool": "export_review_index",
+            "request": {
+                "contract_version": 1,
+                "options": {},
+                "inputs": {"source": {"path": "box.mbox"}},
+                "outputs": {"destination": {"path": "review.sqlite"}},
+            },
+        },
+        "arguments": {"path": "box.mbox", "output_path": "review.sqlite"},
+        "verified_file": "review.sqlite",
+        "consumer": {
+            "id": "check", "server": "file_metadata", "tool": "query_sqlite",
+            "request": {
+                "contract_version": 1,
+                "options": {"sql": "SELECT count(*) AS total FROM messages"},
+                "inputs": {"source": {"$file": "make", "path": "review.sqlite"}},
+            },
+        },
+        "consumer_arguments": {"sql": "SELECT count(*) AS total FROM messages", "path": "review.sqlite"},
+        "consumer_schema_digest": "0458ac717e8a939435c3d14814bf05f8329a17dd35d88d099165e067f94fe6b8",
+    }
+
+    def setUp(self):
+        MailTests.setUp(self)
+        self.path = self.path.rename(self.inp / "box.mbox")
+        self.index = self.out / self.HANDOFF["verified_file"]
+        self.consumer_roots = [self.out]
+        self.calls = []
+
+    def _arguments(self, tool, request):
+        descriptor = server.DESCRIPTORS[tool]
+        self.assertEqual(descriptor, SuiteDiscoveryTests.OPERATIONS[tool])
+        self.assertEqual(request["contract_version"], 1)
+        args = request["options"].copy()
+        self.assertTrue(args.keys() <= {option["field"] for option in descriptor["options"]})
+        for group in ("inputs", "outputs"):
+            roles = request.get(group, {})
+            for binding in descriptor[group]:
+                role = binding["role"]
+                if binding["required"] or role in roles:
+                    args[binding["field"]] = roles[role]["path"]
+        return args
+
+    def _pages(self, tool):
+        continuation = server.DESCRIPTORS[tool]["continuation"]
+        self.assertEqual(continuation["query"], "same_selection")
+        request = {"contract_version": 1, "inputs": {"source": {"path": self.path.name}},
+                   "options": {"max_messages": 1}}
+        pages = []
+        seen = set()
+        for number in range(2):
+            if tool == "export_metadata_csv":
+                request["outputs"] = {"destination": {"path": f"page-{number}.csv"}}
+                page = server.export_metadata_csv(**self._arguments(tool, request))
+            else:
+                page = server.inspect_mbox(**self._arguments(tool, request))
+            if pages and page["source_id"] != pages[0]["source_id"]:
+                raise ValueError("source_changed")
+            pages.append(page)
+            cursor = page[continuation["next"]]
+            if cursor is None:
+                return pages
+            if cursor in seen:
+                raise ValueError("repeated_cursor")
+            seen.add(cursor)
+            request["options"][continuation["field"]] = cursor
+        self.fail("unexpected_continuation")
+
+    def test_single_message_pages(self):
+        summaries = self._pages("inspect_mbox")
+        exports = self._pages("export_metadata_csv")
+        self.assertEqual([p["messages"] for p in summaries], [1, 1])
+        self.assertEqual([p["rows"] for p in exports], [1, 1])
+        for i, (summary, page) in enumerate(zip(summaries, exports, strict=True)):
+            name = f"page-{i}.csv"
+            self.assertTrue(page == dict(summary, output_path=name, rows=1))
+            with (self.out / name).open(encoding="utf-8", newline="") as stream:
+                row, = csv.DictReader(stream)
+            self.assertTrue(row["source_id"] == summary["source_id"])
+            self.assertTrue(int(row["offset"]) == (0, OFFSET)[i])
+        self.assertEqual(len(list(self.out.iterdir())), 2)
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_stop_on_bad_continuation(self):
+        first = server.inspect_mbox(self.path.name, max_messages=1)
+        self.assertTrue(bool(first["next_cursor"]))
+        for code, second in (("repeated_cursor", first),
+                             ("source_changed", dict(first, source_id="0" * 64, next_cursor=None))):
+            with patch.object(server, "inspect_mbox", side_effect=[first, second]) as inspect:
+                with self.assertRaisesRegex(ValueError, code):
+                    self._pages("inspect_mbox")
+                self.assertEqual(inspect.call_count, 2)
+                self.assertTrue(inspect.call_args.kwargs == {
+                    "path": self.path.name, "max_messages": 1, "cursor": first["next_cursor"]})
+        other = self.inp / "other.mbox"
+        other.write_bytes(MAILBOX)
+        with self.assertRaisesRegex(mail.MailError, "source_changed"):
+            server.export_metadata_csv(other.name, "stale.csv", cursor=first["next_cursor"], max_messages=1)
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == other.read_bytes() == MAILBOX)
+
+    def test_message_and_part_use_distinct_identities(self):
+        from email.message import EmailMessage
+
+        message = EmailMessage()
+        message.set_content("SECRET BODY")
+        payload = b"private data"
+        message.add_attachment(payload, maintype="application", subtype="pdf", filename="../secret.pdf")
+        raw = message.as_bytes()
+        source = TAKEOUT + FIRST + UNIX + raw
+        self.path.write_bytes(source)
+        self._pages("export_metadata_csv")
+        with (self.out / "page-1.csv").open(encoding="utf-8", newline="") as stream:
+            row, = csv.DictReader(stream)
+        args = self._arguments("export_eml", {
+            "contract_version": 1, "inputs": {"source": {"path": self.path.name}},
+            "outputs": {"destination": {"path": "selected.eml"}},
+            "options": {"source_id": row["source_id"], "offset": int(row["offset"])},
+        })
+        self.assertTrue(args["offset"] == OFFSET)
+        with self.assertRaisesRegex(mail.MailError, "invalid_offset"):
+            server.export_eml(**dict(args, offset=OFFSET + 1))
+        with self.assertRaisesRegex(mail.MailError, "source_changed"):
+            server.export_eml(**dict(args, source_id=hashlib.sha256(raw).hexdigest()))
+        self.assertEqual(len(list(self.out.iterdir())), 2)
+        exported = server.export_eml(**args)
+        eml = self.out / args["output_path"]
+        self.assertTrue(eml.read_bytes() == raw)
+        self.assertTrue(exported["sha256"] == hashlib.sha256(raw).hexdigest())
+        with patch.dict(os.environ, MBOX_MCP_INPUT_ROOTS=str(self.out)):
+            facts = server.inspect_eml(**self._arguments("inspect_eml", {
+                "contract_version": 1, "inputs": {"source": {"path": eml.name}}, "options": {},
+            }))
+            self.assertTrue(facts["source_id"] == exported["sha256"] != row["source_id"])
+            self.assertFalse("secret" in str(facts).lower())
+            part, = facts["attachments"]
+            self.assertGreater(part["index"], 0)
+            args = self._arguments("export_attachment", {
+                "contract_version": 1, "inputs": {"source": {"path": eml.name}},
+                "outputs": {"destination": {"path": "selected.pdf"}},
+                "options": {"source_id": facts["source_id"], "index": part["index"]},
+            })
+            with self.assertRaisesRegex(mail.MailError, "source_changed"):
+                server.export_attachment(**dict(args, source_id=row["source_id"]))
+            with self.assertRaisesRegex(mail.MailError, "invalid_index"):
+                server.export_attachment(**dict(args, index=127))
+            self.assertEqual(len(list(self.out.iterdir())), 3)
+            saved = server.export_attachment(**args)
+        self.assertTrue(saved == dict(part, output_path="selected.pdf"))
+        self.assertTrue((self.out / "selected.pdf").read_bytes() == payload)
+        self.assertTrue(saved["sha256"] == hashlib.sha256(payload).hexdigest())
+        self.assertTrue(eml.read_bytes() == raw and self.path.read_bytes() == source)
+
+    def _check_grants(self):
+        roots = server.list_roots()
+        if (roots["input_roots"] != [str(self.inp)] or str(self.out) not in roots["output_roots"]
+                or self.consumer_roots != [self.out]):
+            raise ValueError("denied")
+
+    def _inspect_index(self):
+        if any(os.path.lexists(str(self.index) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("sidecar")
+        if self.index.is_symlink() or not self.index.is_file() or self.index.stat().st_nlink != 1:
+            raise ValueError("invalid_file")
+        return {"producer": self.HANDOFF["producer"]["id"], "path": self.HANDOFF["verified_file"],
+                "size": self.index.stat().st_size, "sha256": hashlib.sha256(self.index.read_bytes()).hexdigest()}
+
+    def _produce(self):
+        self._check_grants()
+        producer = self.HANDOFF["producer"]
+        self.assertEqual((producer["server"], producer["tool"]), ("mbox", "export_review_index"))
+        self.assertIsNone(server.DESCRIPTORS[producer["tool"]]["continuation"])
+        args = self._arguments(producer["tool"], producer["request"])
+        self.assertEqual(args, self.HANDOFF["arguments"])
+        self.assertEqual(args["output_path"], self.HANDOFF["verified_file"])
+        self.assertFalse(os.path.lexists(self.index))
+
+        # Hold the writer connection so garbage collection cannot hide a missing close.
+        connections = []
+        connect = sqlite3.connect
+
+        def track_writer(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            connections.append(db)
+            return db
+
+        with patch.object(sqlite3, "connect", side_effect=track_writer):
+            result = server.export_review_index(**args)
+        self.assertTrue(bool(connections))
+        for db in connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        self.assertTrue(result["output_path"] == args["output_path"])
+        self.assertTrue(result["mbox_sha256"] == hashlib.sha256(MAILBOX).hexdigest())
+        self.assertEqual(result["size_bytes"], len(MAILBOX))
+        self.assertEqual(result["messages"], 2)
+        self.assertFalse("next_cursor" in result)
+        self.assertTrue(list(self.out.iterdir()) == [self.index])
+        return result, self._inspect_index()
+
+    def _query_sqlite(self, route, arguments):
+        self.calls.append((route, arguments))
+        path = self.consumer_roots[0] / arguments["path"]
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            cursor = db.execute(arguments["sql"])
+            self.assertEqual([column[0] for column in cursor.description], ["total"])
+            (total,), = cursor.fetchall()
+        return {"total": total}
+
+    def _consume(self, receipt, *, schema_digest, status="ok", item="ok", consumer=None):
+        self._check_grants()
+        if status != "ok" or item != "ok":
+            raise ValueError("incomplete")
+        if consumer is None:
+            consumer = self.HANDOFF["consumer"]
+        route = (consumer["server"], consumer["tool"])
+        request = consumer["request"]
+        if (route != ("file_metadata", "query_sqlite") or request["contract_version"] != 1
+                or schema_digest != self.HANDOFF["consumer_schema_digest"]):
+            raise ValueError("contract_changed")
+        if receipt is None:
+            raise ValueError("missing_receipt")
+        if request["inputs"] != {"source": {"$file": receipt["producer"], "path": receipt["path"]}}:
+            raise ValueError("wrong_reference")
+        if receipt != self._inspect_index():
+            raise ValueError("stale_receipt")
+        arguments = {"path": receipt["path"], **request["options"]}
+        if arguments != self.HANDOFF["consumer_arguments"]:
+            raise ValueError("wrong_arguments")
+        return self._query_sqlite(route, arguments)
+
+    def test_review_index_handoff(self):
+        first = server.inspect_mbox(self.path.name, max_messages=1)
+        self.assertEqual(first["messages"], 1)
+        self.assertTrue(bool(first["next_cursor"]))
+        result, receipt = self._produce()
+        self.assertTrue(result["source_id"] == first["source_id"])
+        counts = self._consume(receipt, schema_digest=self.HANDOFF["consumer_schema_digest"])
+        self.assertEqual(counts, {"total": 2})
+        self.assertEqual(counts["total"], result["messages"])
+        expected = self.HANDOFF["consumer"]
+        self.assertTrue(self.calls == [((expected["server"], expected["tool"]), self.HANDOFF["consumer_arguments"])])
+        self.assertTrue(self._inspect_index() == receipt)
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_reject_unverified_index_before_query(self):
+        _, receipt = self._produce()
+        consumer = self.HANDOFF["consumer"]
+        request = consumer["request"]
+        reference = request["inputs"]["source"]
+
+        def reject(code, proof=receipt, **changes):
+            kwargs = {"schema_digest": self.HANDOFF["consumer_schema_digest"], **changes}
+            with self.assertRaisesRegex(ValueError, f"^{code}$"):
+                self._consume(proof, **kwargs)
+            self.assertEqual(len(self.calls), 0)
+            self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+        reject("missing_receipt", None)
+        reject("incomplete", status="partial")
+        reject("incomplete", item="failed")
+        reject("contract_changed", schema_digest="0" * 64)
+        reject("contract_changed", consumer=dict(consumer, server="mbox"))
+        reject("contract_changed", consumer=dict(consumer, tool="inspect_file"))
+        reject("wrong_arguments", consumer=dict(consumer, request=dict(request, options={"sql": "SELECT 1"})))
+        options = dict(request["options"], path="other.sqlite")
+        reject("wrong_arguments", consumer=dict(consumer, request=dict(request, options=options)))
+        for change in ({"$file": "other"}, {"path": "other.sqlite"}):
+            inputs = {"source": {**reference, **change}}
+            reject("wrong_reference", consumer=dict(consumer, request=dict(request, inputs=inputs)))
+        reject("stale_receipt", dict(receipt, size=receipt["size"] + 1))
+        reject("stale_receipt", dict(receipt, sha256="0" * 64))
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(self.index) + suffix)
+            sidecar.touch()
+            reject("sidecar")
+            sidecar.unlink()
+        with patch.dict(os.environ, MBOX_MCP_OUTPUT_ROOTS=str(self.inp)):
+            reject("denied")
+        for roots in ([], [self.inp], [self.out, self.inp]):
+            with patch.object(self, "consumer_roots", roots):
+                reject("denied")
+        self.assertTrue(self._inspect_index() == receipt)
+        # A same-size replacement must fail even with the original receipt.
+        data = self.index.read_bytes()
+        self.index.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        reject("stale_receipt")
+
+    def test_require_grants_before_index_export(self):
+        with patch.object(server, "export_review_index") as export:
+            with patch.dict(os.environ, MBOX_MCP_INPUT_ROOTS=os.pathsep.join(map(str, (self.inp, self.out)))):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            with patch.dict(os.environ, MBOX_MCP_OUTPUT_ROOTS=str(self.inp)):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            with patch.object(self, "consumer_roots", []):
+                with self.assertRaisesRegex(ValueError, "denied"):
+                    self._produce()
+            export.assert_not_called()
+        self.assertEqual(len(self.calls), 0)
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+
+    def test_index_source_change_and_publication_race(self):
+        # Simulate a new identity at the post-read check. Keep the mail intact.
+        with patch.object(server, "_identity", side_effect=["1" * 64, "2" * 64]):
+            with self.assertRaisesRegex(mail.MailError, "source_changed"):
+                self._produce()
+        self.assertFalse(any(self.out.iterdir()))
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+        publish = fs.publish
+
+        def race(staged, target):
+            target.write_bytes(b"keep")
+            publish(staged, target)
+
+        with patch.object(fs, "publish", side_effect=race):
+            with self.assertRaisesRegex(mail.MailError, "conflict"):
+                self._produce()
+        self.assertTrue(list(self.out.iterdir()) == [self.index])
+        self.assertTrue(self.index.read_bytes() == b"keep")
+        self.assertTrue(self.path.read_bytes() == MAILBOX)
+        self.assertEqual(len(self.calls), 0)
 
 
 class StreamTests(unittest.TestCase):
