@@ -290,12 +290,27 @@ last successful cursor. Check the error before retrying.
 
 ## Private attachment handoff
 
-Use `inspect_eml` on a local EML or the result of `export_eml`. If necessary,
-bind the export folder as an input root. The limit is 8 MiB and 128 MIME
-parts. The result omits message text and original attachment names.
+Use `mbox.inspect_eml` on one local EML under a permitted input root.
+Check `mbox.list_roots` first. An output grant alone does not give read
+access. The EML limit is 8 MiB and 128 MIME parts. A message can fit the
+mailbox export limit and still exceed these limits.
 
-Pass the EML `source_id`, the attachment `index`, and a new `output_path`
-to `export_attachment`. Use the suggested suffix. Unknown types use `.bin`.
-The server ignores sender paths and refuses to replace files. MIME labels
-are claims. Check the result with `metadata.inspect_file` before routing a
-photo to VIPS, a ZIP to Archive or a video to FFmpeg.
+1. For an exported message, compare the `source_id` from `mbox.inspect_eml`
+   with the `sha256` from `mbox.export_eml`. Stop on a mismatch. The
+   `source_id` from the CSV identifies the mailbox. The EML ID is the
+   SHA-256 of the message file.
+2. Choose a row in `attachments`. Pass its `index`, the EML `path`, the EML
+   `source_id` and a new `output_path` to `mbox.export_attachment`. Use the
+   row's `suffix` (`.bin` for unknown types). The index counts MIME parts
+   and can differ from the row number.
+3. Compare the returned `bytes` and `sha256` with the selected row. Check
+   the saved file with `archive.verify_files` under an approved input root.
+   Supply an opaque ID, the relative path and the row's values as
+   `expected_size` and `expected_sha256`. Require a `match` result.
+4. Treat the MIME type and suffix as untrusted. Call
+   `file_metadata.inspect_file` under that server's input grant before
+   you choose a media tool. The Archive Python host uses the alias
+   `metadata` for `file_metadata`.
+
+The server omits message text and original attachment names from the
+inspection result. It ignores sender paths and refuses to replace files.
