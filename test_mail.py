@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -483,6 +483,558 @@ class MailTests(unittest.TestCase):
                 self.assertNotIn("private.mbox", str(denied))
 
         asyncio.run(asyncio.wait_for(exercise(), timeout=25))
+
+
+class SuiteDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    # Keep these public examples independent of the server and its installation path.
+    LEGACY = {
+        "inputs": 1,
+        "format": "mbox",
+        "max_messages": 100000,
+        "page_bytes": 268435456,
+        "max_message_bytes": 536870912,
+        "max_header_bytes": 262144,
+        "max_field_bytes": 8192,
+        "max_top_n": 50,
+        "page_unique_keys": 16384,
+        "csv_columns": [
+            "source_id",
+            "offset",
+            "message_bytes",
+            "date_utc",
+            "from",
+            "to",
+            "cc",
+            "bcc",
+            "labels",
+            "message_id",
+            "subject",
+            "issues",
+        ],
+        "overwrite": False,
+        "eml_bytes": 8388608,
+        "review_index": {
+            "max_bytes": 68719476736,
+            "max_messages": 1000000,
+            "database_bytes": 2147483648,
+            "identity_bytes": 1048576,
+            "mime_bytes": 67108864,
+            "mime_parts": 128,
+            "comparison_body_bytes": 1048576,
+            "address_fields": [
+                "from",
+                "to",
+                "cc",
+                "bcc",
+                "reply-to",
+                "delivered-to",
+                "x-original-to",
+                "x-forwarded-to",
+                "x-forwarded-for",
+            ],
+        },
+        "attachment_suffixes": [".bin", ".gif", ".gpx", ".heic", ".jpg", ".mp3", ".mp4", ".pdf", ".png", ".zip"],
+        "handoff": ["export_eml", "inspect_eml", "export_attachment", "metadata.inspect_file"],
+    }
+    OPERATIONS = {
+        "capabilities": {
+            "tool": "capabilities",
+            "action": "discover",
+            "subject": "mail.capabilities",
+            "meaning": "support",
+            "inputs": [],
+            "outputs": [],
+            "schema_digest": "87ae336551c7b2413f5853b5a7d4608faa971171abaa2dd0c97a8d0a922710e7",
+            "options": [
+                {"field": "contract_version", "type": "integer", "required": False},
+                {"field": "tool", "type": "string", "required": False},
+                {"field": "limit", "type": "integer", "required": False},
+                {"field": "cursor", "type": "string", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": False,
+            "probe": None,
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_attachment": {
+            "tool": "export_attachment",
+            "action": "export",
+            "subject": "mail.attachment",
+            "meaning": "attachment_file",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "message",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "09f42e41767a8efeaa987cba186037c2538a9fc33d470374d79022ead3e8aff6",
+            "options": [
+                {"field": "index", "type": "integer", "required": True},
+                {"field": "source_id", "type": "string", "required": True},
+            ],
+            "units": {"index": "part_index"},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_eml": {
+            "tool": "export_eml",
+            "action": "export",
+            "subject": "mail.message",
+            "meaning": "stored_message",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "1603d3b946f64b251204cad8ce66942a3c657196b08de43c0ce40876562c440b",
+            "options": [
+                {"field": "offset", "type": "integer", "required": True},
+                {"field": "source_id", "type": "string", "required": True},
+            ],
+            "units": {"offset": "bytes"},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_metadata_csv": {
+            "tool": "export_metadata_csv",
+            "action": "export",
+            "subject": "mailbox.metadata_csv",
+            "meaning": "header_csv_page",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "8750a90353ed87194e4b227d138d7e82b671429d883a513897c14c85ae22baa7",
+            "options": [
+                {"field": "cursor", "type": "string|null", "required": False},
+                {"field": "max_messages", "type": "integer", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "export_review_index": {
+            "tool": "export_review_index",
+            "action": "export",
+            "subject": "mailbox.index",
+            "meaning": "sqlite_snapshot",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "identities",
+                    "field": "identities_path",
+                    "kind": "file",
+                    "required": False,
+                },
+            ],
+            "outputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "destination",
+                    "field": "output_path",
+                    "kind": "file",
+                    "required": True,
+                },
+            ],
+            "schema_digest": "15e8dc8ffe44db35b78e2fe985044a130166732376790ffd88775dfd72bd8c73",
+            "options": [
+                {"field": "as_of", "type": "string|null", "required": False},
+                {"field": "compare_label", "type": "string|null", "required": False},
+                {"field": "include_mime", "type": "boolean", "required": False},
+            ],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "write",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status", "artifact_receipt_if_written"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 86400},
+            "native_only": None,
+            "details": {},
+        },
+        "inspect_eml": {
+            "tool": "inspect_eml",
+            "action": "inspect",
+            "subject": "mail.message",
+            "meaning": "attachment_index",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "message",
+                    "required": True,
+                },
+            ],
+            "outputs": [],
+            "schema_digest": "c7c59e18b78c3f48d5fc626a7977708a28a348b72662a75b000a69056d90b525",
+            "options": [],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "inspect_mbox": {
+            "tool": "inspect_mbox",
+            "action": "inspect",
+            "subject": "mail.mailbox",
+            "meaning": "page_summary",
+            "inputs": [
+                {
+                    "many": False,
+                    "glob": False,
+                    "min_count": 1,
+                    "max_resolved": 1,
+                    "role": "source",
+                    "field": "path",
+                    "kind": "mailbox",
+                    "required": True,
+                },
+            ],
+            "outputs": [],
+            "schema_digest": "e5a2b9a30e626fc9b6766218ad02b347defa6b3fc564d506aad69b100d155be7",
+            "options": [
+                {"field": "cursor", "type": "string|null", "required": False},
+                {"field": "max_messages", "type": "integer", "required": False},
+                {"field": "top_n", "type": "integer", "required": False},
+            ],
+            "units": {},
+            "continuation": {
+                "field": "cursor",
+                "type": "string",
+                "next": "next_cursor",
+                "terminal": None,
+                "query": "same_selection",
+            },
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": "capabilities",
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 3600},
+            "native_only": None,
+            "details": {},
+        },
+        "list_roots": {
+            "tool": "list_roots",
+            "action": "discover",
+            "subject": "mail.roots",
+            "meaning": "root_grants",
+            "inputs": [],
+            "outputs": [],
+            "schema_digest": "3eee68a994f38e2617d40afe093c2e6c5b15debdc3676f14eebf518678964ac1",
+            "options": [],
+            "units": {},
+            "continuation": None,
+            "approval": "none",
+            "availability": "unknown",
+            "reason": "not_probed",
+            "effect": "read",
+            "private": True,
+            "probe": None,
+            "proofs": ["native_status"],
+            "limits": {"request_bytes": 524288, "timeout_seconds": 600},
+            "native_only": None,
+            "details": {},
+        },
+    }
+    EXAMPLE = {
+        "protocol": "2025-11-25",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "integer", "const": 1, "default": None},
+                "tool": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$", "default": None},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "cursor": {"type": "string", "minLength": 1, "maxLength": 4096, "default": None},
+            },
+        },
+        "output_schema": {"type": "object", "additionalProperties": True},
+        "request": {"contract_version": 1, "tool": "capabilities", "limit": 20},
+        "response": {
+            "contract_version": 1,
+            "server": "mbox",
+            "status": "ok",
+            "operations": [OPERATIONS["capabilities"]],
+            "next_cursor": None,
+            "warnings": [],
+        },
+        "pagination": {
+            "request": {"contract_version": 1, "limit": 1},
+            "order": [
+                "capabilities",
+                "export_attachment",
+                "export_eml",
+                "export_metadata_csv",
+                "export_review_index",
+                "inspect_eml",
+                "inspect_mbox",
+                "list_roots",
+            ],
+            "terminal": None,
+            "expired": {
+                "contract_version": 1,
+                "server": "mbox",
+                "status": "error",
+                "operations": [],
+                "next_cursor": None,
+                "warnings": ["stale_cursor"],
+            },
+        },
+    }
+
+    @staticmethod
+    def digest(tool, protocol):
+        data = json.dumps([tool.input_schema, tool.output_schema, protocol],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    @asynccontextmanager
+    async def session(self):
+        with tempfile.TemporaryDirectory() as root:
+            params = StdioServerParameters(
+                command=sys.executable, args=[str(Path(server.__file__).resolve())],
+                env=dict(MBOX_MCP_INPUT_ROOTS=root, MBOX_MCP_OUTPUT_ROOTS=root),
+            )
+            async with asyncio.timeout(25), stdio_client(params) as streams, ClientSession(*streams) as client:
+                info = await client.initialize()
+                yield client, info.protocol_version, root
+
+    async def discover(self, client, request):
+        result = await client.call_tool("capabilities", request)
+        self.assertFalse(result.is_error, result.content)
+        self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+        return result.structured_content
+
+    async def test_stdio_contract_and_pages(self):
+        example = self.EXAMPLE
+        pages = example["pagination"]
+        async with self.session() as (client, protocol, root):
+            self.assertEqual(protocol, example["protocol"])
+            listing = (await client.list_tools()).tools
+            self.assertEqual(sorted(t.name for t in listing), pages["order"])
+            tools = {t.name: t for t in listing}
+            self.assertEqual(tools["capabilities"].input_schema, example["input_schema"])
+            self.assertEqual(tools["capabilities"].output_schema, example["output_schema"])
+            legacy = await self.discover(client, {})
+            self.assertEqual(json.dumps(legacy, sort_keys=True), json.dumps(self.LEGACY, sort_keys=True))
+            self.assertEqual(await self.discover(client, example["request"]), example["response"])
+
+            query = pages["request"].copy()
+            for index, name in enumerate(pages["order"]):
+                reply = await self.discover(client, query)
+                self.assertNotIn(root, str(reply))
+                self.assertEqual(self.digest(tools[name], protocol), self.OPERATIONS[name]["schema_digest"])
+                cursor = reply["next_cursor"]
+                self.assertEqual(reply, dict(example["response"], operations=[self.OPERATIONS[name]],
+                                             next_cursor=cursor))
+                if index + 1 < len(tools):
+                    self.assertIsInstance(cursor, str)
+                    self.assertTrue(cursor)
+                    query["cursor"] = cursor
+            self.assertIs(cursor, pages["terminal"])
+
+    async def test_negotiated_protocol(self):
+        with patch("mcp.client.session.LATEST_HANDSHAKE_VERSION", "2025-06-18"):
+            async with self.session() as (client, protocol, _):
+                self.assertEqual(protocol, "2025-06-18")
+                listing = (await client.list_tools()).tools
+                reply = await self.discover(client, {"contract_version": 1})
+                expected = [dict(self.OPERATIONS[t.name], schema_digest=self.digest(t, protocol))
+                            for t in sorted(listing, key=lambda t: t.name)]
+                self.assertEqual(reply, dict(self.EXAMPLE["response"], operations=expected))
+
+    async def test_invalid_requests(self):
+        async with self.session() as (client, _, root):
+            private = str(Path(root) / "private.mbox")
+            for args in ({"tool": "capabilities"}, {"limit": 20}, {"cursor": private},
+                         *({"contract_version": value} for value in (None, True, 1.0, "1", 0, 2, private)),
+                         *(dict(contract_version=1, limit=v) for v in (None, True, 1.0, "1", 0, 101)),
+                         *(dict(contract_version=1, tool=v) for v in (None, False, private, "", "a" * 65)),
+                         *(dict(contract_version=1, cursor=v) for v in (None, 1, "", "a" * 4097)),
+                         {"contract_version": 1, private: private}):
+                result = await client.call_tool("capabilities", args)
+                self.assertTrue(result.is_error)
+                self.assertIsNone(result.structured_content)
+                self.assertEqual([item.text for item in result.content], ["invalid_argument"])
+                self.assertNotIn(private, str(result))
+            reply = await self.discover(client, dict(contract_version=1, cursor=private))
+            self.assertEqual(reply, self.EXAMPLE["pagination"]["expired"])
+
+    async def test_cursor_scope_and_restart(self):
+        pages = self.EXAMPLE["pagination"]
+        async with self.session() as (client, _, _):
+            first = await self.discover(client, pages["request"])
+            query = dict(pages["request"], cursor=first["next_cursor"])
+            for change in ({"limit": 2}, {"tool": "export_attachment"}):
+                self.assertEqual(await self.discover(client, query | change), pages["expired"])
+            self.assertEqual((await self.discover(client, query))["operations"],
+                             [self.OPERATIONS["export_attachment"]])
+        async with self.session() as (client, _, _):
+            self.assertEqual(await self.discover(client, query), pages["expired"])
+
+    async def test_cursor_expires_without_native_probes(self):
+        pages = self.EXAMPLE["pagination"]
+        with (patch("suite_advertise.time") as clock, patch.object(server, "_path") as path,
+              patch.object(fs, "list_roots") as roots):
+            clock.monotonic.return_value = 100
+            first = await server.mcp.call_tool("capabilities", pages["request"])
+            query = dict(pages["request"], cursor=first.structured_content["next_cursor"])
+            clock.monotonic.return_value = 399
+            valid = await server.mcp.call_tool("capabilities", query)
+            self.assertEqual(valid.structured_content["status"], "ok")
+            clock.monotonic.return_value = 400
+            expired = await server.mcp.call_tool("capabilities", query)
+            self.assertEqual(expired.structured_content, pages["expired"])
+            path.assert_not_called()
+            roots.assert_not_called()
+
+    async def test_live_listing_and_schema_changes(self):
+        listing = await server.mcp.list_tools()
+        for change, warning in (({"name": "replacement"}, "listing_changed"),
+                                ({"input_schema": {"type": "string"}}, "contract_changed"),
+                                ({"output_schema": {"type": "string"}}, "contract_changed")):
+            changed = [t.model_copy(update=change) if t.name == "inspect_mbox" else t for t in listing]
+            with patch.object(server.mcp, "list_tools", return_value=changed):
+                result = await server.mcp.call_tool("capabilities", {"contract_version": 1})
+                self.assertEqual(result.structured_content,
+                                 dict(self.EXAMPLE["pagination"]["expired"], warnings=[warning]))
 
 
 class StreamTests(unittest.TestCase):
