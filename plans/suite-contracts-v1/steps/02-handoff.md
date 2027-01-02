@@ -1,6 +1,6 @@
 ---
 id: 02-handoff
-status: pending
+status: done
 depends_on: [01-discovery]
 touches:
   - test_mail.py
@@ -8,9 +8,9 @@ lane: none
 requirements: [R2, R3]
 gate: .venv/bin/python -m unittest -v test_mail.SuiteHandoffTests test_mail.MailTests.test_page_and_resume test_mail.MailTests.test_eml_attachment test_mail.MailTests.test_source_change_during_export_discards_staged_file test_mail.MailTests.test_no_overwrite_including_publish_race test_mail.MailTests.test_index_is_global_private_and_uses_explicit_rules_before_the_catch_all
 test_level: full
-claimed_by: ""
-claimed_at: ""
-evidence: ""
+claimed_by: codex cli-default
+claimed_at: "2027-01-02T02:45:00Z"
+evidence: gate passed 2027-01-02 at tree 06dde75cde02 (driver-verified)
 ---
 
 # Check mailbox pages and review indexes
@@ -52,6 +52,40 @@ counts and bounded codes in public evidence.
 
 Record the revision, date, gate, result and skips in evidence. If work
 remains, record the cause and next check below.
+
+## Evidence
+
+Local date 2027-01-01. Base `55ca259caf01ba6eb915906dc12d76f75f0f9dc0`.
+Test commit `415fb36b114ee3e8ba07e4796f04d26125e5077a`.
+
+- `git status --short --branch`, `git log -5 --oneline` and
+  `git rev-parse HEAD` showed a clean step branch at the discovery merge.
+  `date +%F` gave the local date.
+- `cat`, `ls`, `head`, `rg` and `sed` located the plan, fixtures, test
+  setup, role map, native calls, grant checks and publication code.
+- `python3 scripts/plan_preflight.py plans/suite-contracts-v1` reported
+  zero errors and zero notes.
+- `.venv/bin/python -m unittest -v test_mail.SuiteHandoffTests` returned
+  0 on each run. The runs covered 3, 6 and 7 tests. No tests skipped.
+- `.venv/bin/python -c 'import json, pathlib, test_mail; assert test_mail.SuiteHandoffTests.HANDOFF == json.loads(pathlib.Path("plans/suite-contracts-v1/fixtures/handoff.json").read_text())'`
+  returned 0. The embedded example matched the fixed fixture.
+- `rg "^gate: " plans/suite-contracts-v1/steps/02-handoff.md` supplied
+  the unchanged gate. It ran once before the test commit.
+  `.venv/bin/python -m unittest -v test_mail.SuiteHandoffTests test_mail.MailTests.test_page_and_resume test_mail.MailTests.test_eml_attachment test_mail.MailTests.test_source_change_during_export_discards_staged_file test_mail.MailTests.test_no_overwrite_including_publish_race test_mail.MailTests.test_index_is_global_private_and_uses_explicit_rules_before_the_catch_all`
+  returned 0. All 12 tests ran in 1.296 seconds. No tests skipped.
+  The producer and read-only query each counted 2 messages.
+  Rejected handoffs made 0 consumer calls.
+- `git diff --stat` and `git diff --check` showed only the test addition
+  and no whitespace errors. `git add -- test_mail.py` staged the tests.
+  `git diff --cached --check` found no errors.
+  `git diff --cached --stat` showed one file.
+  `git commit -m "Test mailbox paging, message identities and verified review index handoff"`
+  created the test commit. The worktree was clean after it.
+- `python3 scripts/build_indexes.py` left the indexes unchanged.
+  `python3 scripts/check_context.py` reported all five checks OK.
+  `git status --short --branch` showed only this evidence file.
+
+The driver owns the full level. The parent owns live peer checks.
 
 ## Resume notes
 
