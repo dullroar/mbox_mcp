@@ -23,7 +23,5 @@ Read the list. Open only the plans whose "Read me when" line matches your task.
   Read me when: comparing plain, HTML and RTF mail or tracing passages through replies and forwards.
 * [for-each-plan/plan.md](./for-each-plan/plan.md)
   Read me when: you want to see the format of a plan. (Template only. Copy this folder to start a plan.)
-* [suite-contracts-v1/plan.md](./suite-contracts-v1/plan.md)
-  Read me when: you need mbox discovery and verified handoffs for mailbox pages and review indexes.
 
 <!-- END GENERATED INDEX -->
