@@ -1,6 +1,6 @@
 ---
 id: 02-handoff
-status: pending
+status: done
 depends_on: [01-discovery]
 touches:
   - test_mail.py
@@ -8,9 +8,9 @@ lane: none
 requirements: [R2, R3]
 gate: .venv/bin/python -m unittest -v test_mail.SuiteHandoffTests test_mail.MailTests.test_page_and_resume test_mail.MailTests.test_eml_attachment test_mail.MailTests.test_source_change_during_export_discards_staged_file test_mail.MailTests.test_no_overwrite_including_publish_race test_mail.MailTests.test_index_is_global_private_and_uses_explicit_rules_before_the_catch_all
 test_level: full
-claimed_by: ""
-claimed_at: ""
-evidence: ""
+claimed_by: codex cli-default
+claimed_at: "2027-01-02T02:45:00Z"
+evidence: gate passed 2027-01-02 at tree 06dde75cde02 (driver-verified)
 ---
 
 # Check mailbox pages and review indexes
